@@ -1,0 +1,77 @@
+cff-version: 1.2.0
+message: >-
+  If you use scprism, please cite this software and the BayesPrism and
+  InstaPrism papers whose methods it implements.
+type: software
+title: scprism
+version: 0.1.0
+abstract: >-
+  scprism is a Python port of BayesPrism, a Bayesian cell type deconvolution
+  method for bulk RNA-seq that combines bulk mixtures with single-cell
+  RNA-seq references. It also integrates fast deterministic approximations
+  inspired by InstaPrism and adds optional GPU acceleration through PyTorch.
+license: MIT
+repository-code: https://github.com/adamyhe/scprism
+url: https://github.com/adamyhe/scprism
+keywords:
+  - cell type deconvolution
+  - bulk RNA-seq
+  - single-cell RNA-seq
+  - Bayesian inference
+  - BayesPrism
+authors:
+  - family-names: He
+    given-names: Adam Youlin
+references:
+  - type: article
+    title: >-
+      Cell type and gene expression deconvolution with BayesPrism enables
+      Bayesian integrative analysis across bulk and single-cell RNA
+      sequencing in oncology
+    authors:
+      - family-names: Chu
+        given-names: Tinyi
+      - family-names: Wang
+        given-names: Zhong
+      - family-names: "Pe'er"
+        given-names: Dana
+      - family-names: Danko
+        given-names: Charles G.
+    journal: Nature Cancer
+    volume: "3"
+    start: "505"
+    end: "517"
+    year: 2022
+    doi: 10.1038/s43018-022-00356-3
+    url: https://www.nature.com/articles/s43018-022-00356-3
+  - type: software
+    title: BayesPrism
+    authors:
+      - family-names: Chu
+        given-names: Tinyi
+      - family-names: Danko
+        given-names: Charles G.
+    repository-code: https://github.com/Danko-Lab/BayesPrism
+    url: https://github.com/Danko-Lab/BayesPrism
+  - type: article
+    title: "InstaPrism: an R package for fast implementation of BayesPrism"
+    authors:
+      - family-names: Hu
+        given-names: Mengying
+      - family-names: Chikina
+        given-names: Maria
+    journal: Bioinformatics
+    volume: "40"
+    issue: "7"
+    year: 2024
+    doi: 10.1093/bioinformatics/btae440
+    url: https://academic.oup.com/bioinformatics/article/40/7/btae440/7708397
+  - type: software
+    title: InstaPrism
+    authors:
+      - family-names: Hu
+        given-names: Mengying
+      - family-names: Chikina
+        given-names: Maria
+    repository-code: https://github.com/humengying0907/InstaPrism
+    url: https://github.com/humengying0907/InstaPrism

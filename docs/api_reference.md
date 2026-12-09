@@ -1,0 +1,492 @@
+# Public API and result objects
+
+[Documentation index](README.md) | [Inference methods](inference_methods.md) |
+[Testing and benchmarking](testing_and_benchmarking.md)
+
+This page is a practical reference for the supported public API. The functions
+below are exported directly from `scprism`; control classes live in their
+respective sampler and optimization modules.
+
+```python
+from scprism import (
+    cleanup_genes,
+    get_exp,
+    get_exp_stat,
+    get_fraction,
+    learn_embedding,
+    learn_embedding_nmf,
+    new_prism,
+    new_prism_from_adata,
+    run_prism,
+    scprism_to_adata,
+    select_gene_type,
+    select_marker,
+    update_theta,
+)
+```
+
+## Core workflow
+
+### `new_prism()`
+
+```python
+new_prism(
+    reference,
+    cell_type_labels,
+    cell_state_labels,
+    mixture,
+    ref_gene_names,
+    mixture_gene_names,
+    sample_names=None,
+    key=None,
+    outlier_cut=0.01,
+    outlier_fraction=0.1,
+    pseudo_min=1e-8,
+)
+```
+
+Construct a `Prism` from a reference matrix shaped
+`(cells_or_states, reference_genes)` and a bulk matrix shaped
+`(samples, mixture_genes)`.
+
+- Matrices must contain finite, non-negative, count-like values.
+- `cell_state_labels=None` creates one state per cell type.
+- Genes are aligned by name and stored in deterministic sorted order.
+- `key` enables tumor mode and must name the malignant cell type.
+- Sparse inputs are accepted and kept sparse during ingestion.
+
+The returned object contains normalized cell-state and cell-type references,
+the aligned mixture, the state-to-type map, and sample/gene labels.
+
+### Input requirements
+
+| Input | Shape | Meaning |
+| --- | --- | --- |
+| `reference` | `(cells_or_states, reference_genes)` | Raw single-cell counts or pre-aggregated state counts |
+| `mixture` | `(samples, mixture_genes)` | Raw bulk RNA-seq counts |
+| `cell_type_labels` | `reference.shape[0]` | Cell type for each reference row |
+| `cell_state_labels` | `reference.shape[0]` or `None` | Cell state for each reference row |
+| `ref_gene_names` | `reference.shape[1]` | Reference gene identifiers |
+| `mixture_gene_names` | `mixture.shape[1]` | Mixture gene identifiers |
+
+Both matrices must be finite and non-negative. Gene orders may differ because
+`new_prism()` aligns matrices by shared gene name. The aligned gene set is
+sorted for deterministic output.
+
+The default bulk outlier filter is intended for realistic transcriptomes. For
+very small synthetic examples, set `outlier_cut=1.0` to prevent every gene from
+being classified as an outlier.
+
+### `run_prism()`
+
+```python
+run_prism(
+    prism,
+    n_jobs=1,
+    update_gibbs=True,
+    inference_options=None,
+    optimization_options=None,
+    method="bayesprism",
+    backend=None,
+    progress=False,
+    keep_cell_state_z=False,
+)
+```
+
+Run initial joint inference, update the reference, and run a final theta-only
+pass. Set `update_gibbs=False` to stop after initial inference.
+
+`keep_cell_state_z` controls whether the cell-state-resolution posterior `Z`
+(`posterior_initial_cell_state.Z`) is retained. It is off by default: that
+array is the largest object the pipeline produces — 1.6 GB for the 169-sample
+GBM reference at K=73 — and nothing inside the library reads it, since the
+reference update and final theta pass consume the cell-*type* Z. With it off
+the block is freed as soon as `merge_k` has consumed it, so it is not carried
+through the reference update, the final theta pass, or the returned result.
+Turn it on if you need `get_exp(..., state_or_type="state")`, which raises a
+message naming the flag otherwise. Cell-state *fractions*
+(`get_fraction(..., "state")`) come from theta and are always available.
+
+`method` accepts `"bayesprism"` or `"instaprism"`. `backend` selects the
+implementation within that method family: `"numpy"` by default, `"torch"` for
+auto Torch device selection, or `"torch_cpu"` / `"torch_cuda"` / `"torch_mps"`
+for explicit Torch devices. `"torch_cuda"` also targets AMD GPUs transparently
+when a ROCm build of `torch` is installed (untested in this project, but
+expected to work). `"torch_mps"` (Apple GPUs) is available for `"instaprism"` —
+BayesPrism Gibbs supports `"numpy"` and Torch CPU/CUDA backends only, since its
+sampler depends on ops without MPS kernels. The CPU InstaPrism backend uses
+batched BLAS GEMMs on dense input and Numba CSR kernels on sparse input (Numba
+is a core dependency).
+
+Named backends that cannot be imported or constructed warn and fall back to
+the NumPy Gibbs backend. Errors raised after backend construction are not
+silenced.
+
+`n_jobs` controls sample-level inference parallelism and reference
+optimization. Backend-specific native thread pools, such as Torch CPU threads,
+are configured separately.
+
+### `update_theta()`
+
+```python
+update_theta(
+    scp_result,
+    inference_options=None,
+    optimization_options=None,
+    method=None,
+    backend=None,
+    n_jobs=1,
+    progress=False,
+)
+```
+
+Reuse the stored initial joint posterior, then repeat only the reference update
+and final theta pass. By default it reuses the stored method/backend. This is
+useful when changing optimization controls or the backend used for final
+fractions. The initial allocations are not resampled.
+
+## Option dictionaries
+
+Gibbs backends accept these `inference_options`:
+
+```python
+
+inference_options = dict(
+    chain_length=1000,
+    burn_in=500,
+    thinning=2,
+    alpha=1e-8,
+    seed=123,
+    allocation_sampler="exact",
+)
+```
+
+`chain_length`, `burn_in`, and `thinning` define retained MCMC states.
+
+`allocation_sampler` applies only to Gibbs backends:
+
+- `"exact"` uses constrained multinomial allocations and is the reference
+  BayesPrism-compatible behavior.
+- `"poisson"` uses independent Poisson allocations and is an experimental
+  stochastic approximation.
+
+InstaPrism instead accepts:
+
+```python
+inference_options = dict(max_iter=100, tol=0.0, alpha=1e-8)
+```
+
+In `run_prism()`, InstaPrism defaults to `max_iter=max(100, 2*K)` and `tol=0.0`,
+matching R InstaPrism's fixed iteration count.
+
+Backend-specific validation rejects unknown or ignored fields.
+
+### Choosing between the NumPy/Numba and CUDA backends
+
+There is no `backend="auto"`. Pick one explicitly — selecting a backend also
+selects a precision (`float64` on CPU, `float32` on CUDA/MPS), so keeping the
+choice explicit guarantees consistent numerical behavior across machines.
+
+### Sparse mixtures
+
+`new_prism()` accepts a `scipy.sparse` mixture and **keeps it sparse** rather
+than densifying at ingestion.
+
+What each backend does with it:
+
+| backend | behaviour with a sparse mixture |
+| --- | --- |
+| `torch_*` (CPU/CUDA/MPS) | Densifies **one chunk at a time**; peak host memory is one chunk rather than the full matrix. |
+| `instaprism` (NumPy/Numba) | Runs a **CSR kernel** over stored entries only — nothing is densified, and output is bitwise identical to the dense path. |
+
+Passing a dense array keeps the standard dense path in all cases.
+
+### `chunk_size` (Torch backends)
+
+Torch backends process samples in chunks targeting a **fixed 256 MiB working
+set per chunk** by default (`chunk_size=None`), or a user-pinned integer sample
+count:
+
+```python
+inference_options = dict(max_iter=100, tol=0.0, alpha=1e-8, chunk_size=2000)
+```
+
+Pin `chunk_size` to an integer if you need bitwise-reproducible reruns across
+different free-memory states.
+
+Reference updates accept these `optimization_options`:
+
+```python
+optimization_options = dict(
+    max_iter=500,
+    trace=0,
+    tol=0.0,
+    max_na=500,
+    sigma=2.0,
+    optimizer="MAP",
+    n_jobs=1,
+)
+```
+
+Use `optimizer="MAP"` for the regularized reference update or
+`optimizer="MLE"` for the unregularized variant.
+
+## Result objects
+
+`run_prism()` and `update_theta()` return an `SCPrism` object.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `prism` | `Prism` | Aligned inputs and normalized references |
+| `posterior_initial_cell_state` | `JointPost` | Initial state-level joint posterior. Its `Z` is `None` unless `run_prism(..., keep_cell_state_z=True)` — see below |
+| `posterior_initial_cell_type` | `JointPost` | Initial posterior merged to cell types |
+| `reference_update` | `RefPhi` or `RefTumor` or `None` | Updated reference |
+| `posterior_theta_f` | `ThetaPost` or `None` | Final cell-type fractions |
+| `control_param` | `dict` | Controls and resolved backend metadata |
+
+`JointPost` arrays:
+
+- `Z`: `(samples, genes, states_or_types)`
+- `theta`: `(samples, states_or_types)`
+- `theta_cv`: `(samples, states_or_types)`
+
+For Gibbs, `Z` and `theta` are posterior means over retained samples and
+`theta_cv` is the empirical CV across retained samples. For InstaPrism, `Z`
+contains expected allocations (reconstructed on demand) and `theta_cv` is
+NaN-filled. `ThetaPost` contains only `theta` and `theta_cv`; the final pass
+does not create gene-level allocations.
+
+### Choosing an output
+
+| Question | Recommended output |
+| --- | --- |
+| Final cell-type fractions after reference update | `get_fraction(result, which_theta="final")` |
+| Initial cell-type fractions | `get_fraction(result, which_theta="initial", state_or_type="type")` |
+| Initial cell-state fractions | `get_fraction(result, which_theta="initial", state_or_type="state")` |
+| Allocated expression for one type | `get_exp(result, cell_name=..., state_or_type="type")` |
+| Allocated expression for several types | `rebuild_cell_type_z(result, cell_names=(...))` — one call, not a `get_exp` loop |
+| Allocated expression for one state | `get_exp(result, cell_name=..., state_or_type="state")` — requires `run_prism(..., keep_cell_state_z=True)` |
+
+Initial fractions come from joint inference against the original reference.
+Final fractions come from a theta-only pass against the updated reference and
+are available only at cell-type resolution.
+
+Backend resolution is recorded in:
+
+```python
+scp_result.control_param["method_requested"]
+scp_result.control_param["method_used"]
+scp_result.control_param["backend_requested"]
+scp_result.control_param["backend_used"]
+scp_result.control_param["backend_fallback"]
+```
+
+Store these values with analysis metadata, especially when requesting optional
+Torch backends that may fall back to NumPy.
+
+## Extracting results
+
+### `get_fraction()`
+
+```python
+get_fraction(scp_result, which_theta="final", state_or_type="type")
+```
+
+Return a labeled samples-by-components `pandas.DataFrame`.
+
+- `which_theta="initial"` or `"first"` selects the initial posterior.
+- `which_theta="final"` selects the final theta-only posterior.
+- Initial results support `state_or_type="state"` or `"type"`.
+- Final results are cell-type only. Requesting final state output warns and
+  returns cell-type fractions.
+
+### `get_exp()`
+
+```python
+get_exp(scp_result, cell_name, state_or_type="type")
+```
+
+Return a samples-by-genes `DataFrame` for one cell state or type. Values always
+come from the initial `Z` posterior because the final theta pass has no `Z`.
+These values are allocated counts, not normalized expression profiles.
+
+**Cell-type expression is reconstructed on demand, not stored.** For
+`instaprism`, the `(N, G, T)` posterior `Z` is a deterministic function of the
+theta its own pass returns, so `run_prism` keeps only the statistics the
+reference update reads and `get_exp` rebuilds the slice you ask for. That takes
+131 MB off the peak on the GBM reference and costs ~57 ms per call at that
+scale; values agree with a run that stored the block to 3.5e-16. Nothing about
+the call changes.
+
+Gibbs is unaffected — its `Z` is sampled rather than determined by theta, so it
+is stored as before.
+
+### `rebuild_cell_type_z()`
+
+```python
+rebuild_cell_type_z(scp_result, cell_names=None, n_jobs=1)
+```
+
+Rebuild the `(N, G, T)` cell-type `Z` that `run_prism` no longer stores, or
+just the types named in `cell_names` (returned in that order). This is what
+`get_exp(..., state_or_type="type")` calls.
+
+**Ask for every cell type you need in one call.** Restricting `cell_names`
+bounds memory — one type is 21.8 MB against the full block's 131 MB on the GBM
+reference — but it barely bounds time:
+
+| types requested | one rebuild | via a `get_exp` loop |
+| --- | --- | --- |
+| 1 | 43 ms | 197 ms |
+| 2 | 46 ms | 261 ms |
+| 3 | 46 ms | 319 ms |
+| 6 (all) | **52 ms** | **485 ms** |
+
+The rebuild is nearly flat in the number of types because the per-gene
+denominator `sum_k phi[g, k] * theta[k]` runs over all `K` cell states (73 on
+this reference) whichever types are wanted; selecting types only changes which
+of those products are accumulated afterwards. So one type costs almost what all
+of them do, and looping `get_exp` pays that shared denominator once per type —
+about 9x for the six above.
+
+```python
+from scprism import rebuild_cell_type_z
+
+Z = rebuild_cell_type_z(result, cell_names=("tumor", "myeloid"))  # (N, G, 2)
+Z_all = rebuild_cell_type_z(result, n_jobs=8)                     # (N, G, T)
+```
+
+Use `n_jobs` to thread it. Raises for `bayesprism`, whose `Z` is sampled rather
+than determined by theta — those results carry it directly.
+
+### `get_exp_stat()`
+
+```python
+get_exp_stat(
+    sc_dat,
+    cell_type_labels,
+    cell_state_labels=None,
+    gene_names=None,
+    pseudo_count=0.1,
+    cell_count_cutoff=50,
+)
+```
+
+Compute BayesPrism-style marker statistics from a cell-by-gene reference.
+Returns one `DataFrame` per cell type with `pval_up_min` and `min_lfc` columns,
+ready for `select_marker()`.
+
+## Preprocessing
+
+- `cleanup_genes()` filters configured gene groups and genes expressed in too
+  few reference rows. Pass `custom_genelist={group_name: [gene_ids...]}` to
+  filter by your own group→gene mapping instead of the vendored human/mouse
+  table (`species` is ignored when this is given).
+- `select_gene_type()` retains broad GENCODE categories such as
+  `"protein_coding"`, `"pseudogene"`, and `"lincRNA"`. Pass
+  `custom_gene_categories={gene_id: category}` to filter by your own
+  categorization instead of the vendored GENCODE v22 table.
+- `select_marker()` filters a reference to markers passing `pval_up_min` and
+  `min_lfc` thresholds in the output of `get_exp_stat()`.
+
+These helpers return filtered matrices and gene names; they do not mutate the
+input arrays.
+
+## Tumor embedding
+
+`learn_embedding()` requires a completed tumor-mode result and either an
+`eta_prior` matrix or a previous `EmbeddingResult` in `em_result`.
+
+```python
+embedding = learn_embedding(
+    scp_result,
+    eta_prior=eta_prior,
+    cycle=50,
+    method="bayesprism",
+    backend="numpy",
+)
+```
+
+`learn_embedding_nmf()` initializes the prior with scikit-learn NMF and then
+runs the same conditional EM workflow:
+
+```python
+embedding = learn_embedding_nmf(scp_result, n_programs=3, cycle=50)
+```
+
+Important result semantics:
+
+- `eta_prior` and `eta` are shaped `(programs, genes)`.
+- Each row of `eta` sums to one.
+- `omega` is shaped `(samples, programs)`.
+- Each `omega` row sums to the inferred malignant fraction, not to one.
+- `compute_elbo=True` records every cycle; a positive integer records at that
+  interval.
+- `em_result` resumes from a previous embedding result while preserving its
+  prior and program names.
+
+NMF initialization uses `scikit-learn`, a core `scprism` dependency.
+
+## AnnData interoperability
+
+`new_prism_from_adata()` reads reference labels from `.obs`, gene names from
+`.var_names`, sample names from the mixture `.obs_names`, and counts from `.X`
+or a shared `counts_layer`.
+
+```python
+prism = new_prism_from_adata(
+    reference_adata,
+    mixture_adata,
+    cell_type_key="cell_type",
+    cell_state_key="cell_state",
+    malignant_key=None,
+    counts_layer="counts",
+)
+```
+
+If `counts_layer=None`, a guard rejects `.X` matrices whose maximum is at most
+one because they are likely normalized rather than raw counts. Sparse matrices
+are preserved without premature densification.
+
+`scprism_to_adata()` returns a copy with labeled theta matrices in `.obsm` and
+metadata, initial `Z`, and optional embedding outputs in `.uns`.
+
+```python
+adata_out = scprism_to_adata(
+    scp_result,
+    mixture_adata,
+    which_theta="final",
+    embedding_result=embedding,
+)
+```
+
+The input AnnData-like object is not mutated. The exported `Z` always comes
+from `posterior_initial_cell_type`.
+
+### Main exported keys
+
+| Location | Key | Contents |
+| --- | --- | --- |
+| `.obsm` | `scprism_theta` | Initial or final cell-type fractions |
+| `.obsm` | `scprism_theta_cv` | Matching coefficient of variation |
+| `.uns` | `scprism_initial_cell_type_Z` | Per-type samples-by-genes DataFrames |
+| `.obsm` | `scprism_embedding_omega` | Optional absolute tumor-program fractions |
+| `.uns` | `scprism_embedding_eta` | Optional program-by-gene profiles |
+
+All scprism-owned metadata uses the `scprism_` prefix.
+
+## Common problems
+
+- **No shared genes:** verify that reference and mixture use the same identifier
+  system and versioning convention.
+- **Very few shared genes:** check symbols versus Ensembl IDs before treating
+  the result as meaningful.
+- **No final theta:** rerun with `update_gibbs=True`, or request initial
+  fractions.
+- **Backend fallback warning:** inspect `control_param` to confirm which backend
+  actually ran.
+- **Normalized AnnData input:** provide a raw-count layer with
+  `counts_layer=...`.
+
+For statistical differences between backends, continue to
+[Inference methods](inference_methods.md).

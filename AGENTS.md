@@ -1,0 +1,59 @@
+# AGENTS.md
+
+This file provides guidance to coding agents when working with code in this repository.
+
+## Project Overview
+
+**scprism** is a Python port of [BayesPrism](https://github.com/Danko-Lab/BayesPrism) (*Nature Cancer*, 2022) with [InstaPrism](https://github.com/humengying0907/InstaPrism) (*Bioinformatics*, 2024) fast deterministic deconvolution and optional PyTorch/Triton GPU acceleration.
+
+An R reference checkout may exist locally under `references/` in some development environments, but `references/` is gitignored and never a runtime dependency.
+
+## Python Module Map
+
+| Module | Purpose |
+|---|---|
+| `types.py` | Dataclasses for `Prism`, `RefPhi`, `RefTumor`, posterior outputs |
+| `preprocessing.py` | Validation, normalization, sparse-indicator collapsing, bulk outlier filtering |
+| `new_prism.py` | `new_prism()` plus gene-cleanup helpers |
+| `run_prism.py` | Main orchestration for initial inference, reference update, and final theta pass |
+| `embedding.py` | Tumor embedding EM workflow (`learn_embedding`, `learn_embedding_nmf`) |
+| `update_reference.py` | Reference updating logic |
+| `joint_post.py` | Posterior utilities such as state-to-type merging |
+| `extract.py` | Accessors: `get_fraction()`, `get_exp()`, `get_exp_stat()` |
+| `optimization/` | MAP/MLE objectives and Numba-accelerated `rcgminu` optimizer |
+| `sampler/` | Backend protocol and implementations (`NumpyGibbsBackend`, `TorchGibbsBackend`, `InstaPrismBackend`, `TorchInstaPrismBackend`) |
+| `anndata_api.py` | Optional AnnData interoperability layer (`new_prism_from_adata`, `scprism_to_adata`) |
+
+## Backend Guidance
+
+Sampler backends are swappable through the protocol in `src/scprism/sampler/protocol.py`.
+
+Current backends:
+
+- `NumpyGibbsBackend` (`method="bayesprism"`, `backend="numpy"`)
+- `TorchGibbsBackend` (`method="bayesprism"`, `backend="torch"` / `"torch_cpu"` / `"torch_cuda"`)
+- `InstaPrismBackend` (`method="instaprism"`, `backend="numpy"`)
+- `TorchInstaPrismBackend` (`method="instaprism"`, `backend="torch"` / `"torch_cpu"` / `"torch_cuda"` / `"torch_mps"`)
+
+Important implementation details:
+
+- `TorchGibbsBackend` and `TorchInstaPrismBackend` default to `compile=False`.
+- Numba (`numba>=0.58`) is a core dependency used by `optimize_psi` (threaded over cell types), `InstaPrismBackend` CSR/tumor/Z kernels, and host-side expected-Z statistics in `sampler/_allocation.py`.
+- `InstaPrismBackend` runs dense shared-phi input through a batched two-GEMM fixed point (`sampler/_batched_fixed_point.py`) with BLAS threads capped at `n_jobs` via `threadpoolctl`. CSR input and the tumor final pass use per-sample Numba kernels.
+- `TorchInstaPrismBackend` stops at the exact first converging iteration regardless of `check_every` (`_StopRule`) and replays CUDA graphs on NVIDIA CUDA (`_iterate_fixed_point`).
+- Gibbs backends support `inference_options={"allocation_sampler": "poisson"}` as an explicit approximate allocation mode across NumPy and Torch; `allocation_sampler="exact"` remains the default.
+- `TorchGibbsBackend` uses a fused Triton exact-multinomial kernel (`sampler/triton_gibbs.py`) for joint, merged-type, theta-only, tumor, and conditional chains by default (`use_triton=None`) on NVIDIA CUDA cc >= 7.0, float32, `compile=False`. ROCm is excluded from automatic dispatch; `control_param["backend_uses_triton"]` records which path ran. Its binomial must use `libdevice.log`/`tl.div_rn`/`log1p`, not `tl.log`/`/`.
+- Mixtures may arrive as `scipy.sparse` and stay sparse through `new_prism`; backends access them via `sampler.protocol`'s `dense_rows`/`ensure_dense`/`as_sorted_csr`.
+- Do not add hardware-tuned constants to dispatch decisions; cross-backend choice is always explicit by the caller.
+- Final theta-only passes do not produce `Z`; any exported `Z` comes from the initial cell-type posterior.
+- AnnData support is optional and must remain a wrapper layer using the `scprism_*` metadata prefix.
+- In tumor embedding, `omega` rows sum to inferred tumor mass, not to one.
+
+## Testing & Benchmarks
+
+- Core suite: `uv run pytest`
+- GBM R-equivalence tests: `uv run pytest -m slow`
+- Full 169-sample equivalence tests (manual): `uv run pytest -m fullequiv`
+- Deconvolution benchmark: `uv run python benchmarks/benchmark_backends.py --quick`
+- Tumor embedding benchmark: `uv run python benchmarks/benchmark_tumor_embedding.py --quick`
+- Server-generated R fixtures live under gitignored `tests/generated/`; never commit them.

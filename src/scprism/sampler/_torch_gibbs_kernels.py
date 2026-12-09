@@ -1,0 +1,637 @@
+"""Exact-multinomial and Poisson Gibbs chain kernels.
+
+Split out of ``torch_backend.py``. These are the sampling inner loops --
+``TorchGibbsBackend`` binds them and nothing else does. Kept apart from the
+deterministic fixed-point steps because they share no code and have very
+different cost profiles: this is the path that hammers ``torch.binomial`` in a
+sequential loop over K, and the one measured at ~411 ms per iteration at the
+GBM cell-state shape against 0.029 s for an entire deterministic pass.
+
+``torch_backend`` re-exports these, so import sites are unchanged.
+"""
+
+from __future__ import annotations
+
+from ._torch_device import _broadcast_phi_T, _conditional_free_setup
+from ._torch_optional import _TORCH_AVAILABLE, torch
+from .triton_gibbs import _iteration_seeds, triton_gibbs_z
+
+if _TORCH_AVAILABLE:
+
+    def _gibbs_joint_iteration(
+        phi_T: "torch.Tensor",  # (G, K), fixed for the whole chain
+        X: "torch.Tensor",  # (N, G), fixed for the whole chain
+        alpha: float,
+        theta: "torch.Tensor",  # (N, K) — read AND written in place
+        Z_n: "torch.Tensor",  # (N, G, K) — written in place
+        remaining: "torch.Tensor",  # (N, G) scratch, written in place
+        p_rem: "torch.Tensor",  # (N, G) scratch, written in place
+    ) -> None:
+        """One exact-multinomial Gibbs iteration, entirely in place.
+
+        Every input/output is a pre-allocated buffer mutated in place (no
+        Python-level rebinding). That shape was originally adopted so the
+        iteration could be captured once with ``torch.cuda.graph`` and replayed
+        ``chain_length`` times; **that path no longer exists.**
+        ``_GibbsJointGraph``/``_make_graphed_joint_fn``/``use_cuda_graph`` were
+        built, measured, and deliberately reverted -- at realistic sizes each
+        ``torch.binomial`` in the K-loop processes millions of elements, so the
+        iteration is compute-bound and there was little launch overhead for a
+        graph to remove. The in-place buffers are kept anyway: they avoid
+        reallocating an ``(N, G, K)`` tensor per iteration, which is the real
+        cost here.
+
+        **This is the expensive path, by a wide margin.** At the GBM cell-state
+        shape (N=169, G=16,145, K=73, float32 on an RTX 3080) one iteration is
+        ~411 ms and peak VRAM is 4.8 GB, against 0.029 s *total* for the
+        deterministic ``run_all_theta_only`` fixed point at ``max_iter=100`` --
+        so a ``chain_length=1000`` chain is ~411 s, ~14,000x the deterministic
+        path. Two reasons: ``probs`` below is ``(N, G, K)`` = 199M elements
+        where the deterministic loop never exceeds ``(N, G)`` = 2.7M, and the
+        K-loop is 72 *sequential* binomial draws over ``(N, G)``, i.e. 196M
+        draws per iteration. Anything reaching for a fast GBM deconvolution
+        wants the deterministic backends; this exists for R equivalence, where
+        BayesPrism itself is a Gibbs sampler.
+
+        Only the exact-multinomial path is covered; the Poisson-relaxation path
+        is already a single vectorized ``torch.poisson`` call with no per-K
+        launch overhead to eliminate.
+        """
+        K = phi_T.shape[1]
+        # probs[n, g, k] = phi[k, g] * theta[n, k]  →  (N, G, K)
+        probs = phi_T.unsqueeze(0) * theta.unsqueeze(1)
+        # In place: the broadcast multiply above just produced ``probs``, so
+        # nothing else aliases it. Written as ``probs = probs / ...`` this
+        # allocated a *second* ``(N, G, K)`` tensor every iteration -- 797 MB
+        # at the GBM cell-state shape, churned ``chain_length`` times -- which
+        # ``bytes_per_sample`` in ``run_all_joint`` never accounted for.
+        probs /= probs.sum(dim=2, keepdim=True).clamp(min=1e-40)
+
+        # Exact multinomial via sequential conditional binomials over K
+        Z_n.zero_()
+        remaining.copy_(X)  # (N, G)
+        p_rem.fill_(1.0)
+        for k in range(K - 1):
+            pk = (probs[:, :, k] / p_rem.clamp(min=1e-40)).clamp(0.0, 1.0)
+            draws = torch.binomial(remaining, pk)  # (N, G)
+            Z_n[:, :, k] = draws
+            remaining -= draws
+            p_rem -= probs[:, :, k]
+        Z_n[:, :, K - 1] = remaining
+
+        # Theta update via Gamma / Dirichlet trick
+        Z_nk = Z_n.sum(dim=1)  # (N, K)
+        gammas = torch._standard_gamma(Z_nk + alpha)
+        theta.copy_(gammas / gammas.sum(dim=1, keepdim=True))
+
+    def _fused_gibbs_chain(
+        X: "torch.Tensor",
+        phi: "torch.Tensor",
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+        accumulate_z: bool,
+        conditional: "tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None" = None,
+        state_to_type: "torch.Tensor | None" = None,
+        n_types: int = 0,
+        z_gt_only: bool = False,
+        psi_mal: "torch.Tensor | None" = None,
+    ) -> "tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]":
+        """Shared chain loop for the fused Triton exact-multinomial path.
+
+        Same chain as the torch path -- exact multinomial Z draw, then the
+        Gamma/Dirichlet theta update through ``torch._standard_gamma`` -- but
+        the Z draw is one ``triton_gibbs_z`` launch that never materializes
+        ``probs`` or ``Z_n``.
+
+        When ``accumulate_z`` is True:
+        - default: returns ``(N, G, K)`` posterior mean Z.
+        - ``state_to_type`` + ``n_types``: accumulates directly into merged
+          cell-type ``(N, G, n_types)``, avoiding the ``(N, G, K)`` block.
+        - ``z_gt_only=True``: accumulates directly into ``(K, G)`` on device
+          and returns ``(G, K)`` ``Z_gt`` (used by ``learn_embedding``).
+
+        When ``psi_mal`` (``(N, G)``) is given, ``phi`` is ``(K-1, G)``
+        ``psi_env`` and the kernel reads row 0 from ``psi_mal`` without
+        materializing a dense ``(N, K, G)`` reference.
+        """
+        N, G = X.shape
+        K = (phi.shape[0] + 1) if psi_mal is not None else phi.shape[-2]
+        device, dtype = X.device, X.dtype
+        sum_dtype = torch.float64
+        X32 = X.to(torch.float32).contiguous()
+        phi32 = phi.to(torch.float32).contiguous()
+        psi_mal32 = psi_mal.to(torch.float32).contiguous() if psi_mal is not None else None
+        s2t_i32 = (
+            state_to_type.to(device=device, dtype=torch.int32).contiguous()
+            if state_to_type is not None
+            else None
+        )
+        if conditional is None:
+            theta = torch.full((N, K), 1.0 / K, device=device, dtype=torch.float32)
+        else:
+            theta_fixed, fixed_mask, free_idx, tau = conditional
+            tau32 = tau.to(torch.float32).unsqueeze(1)  # (N, 1)
+            K_free = free_idx.numel()
+            # Loop-invariant, hoisted to avoid a device sync per iteration.
+            tau_has_free = bool(tau.max().item() > 0.0)
+            theta = torch.zeros(N, K, device=device, dtype=torch.float32)
+            theta[:, fixed_mask] = theta_fixed[:, fixed_mask].to(torch.float32)
+            theta[:, free_idx] = tau32 / K_free
+        Z_nk = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        if not accumulate_z:
+            Z_sum = None
+        elif z_gt_only:
+            Z_sum = torch.zeros(K, G, device=device, dtype=sum_dtype)
+        elif s2t_i32 is not None:
+            Z_sum = torch.zeros(N, G, n_types, device=device, dtype=sum_dtype)
+        else:
+            Z_sum = torch.zeros(N, G, K, device=device, dtype=sum_dtype)
+        theta_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        theta2_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        n_retained = 0
+        seeds = _iteration_seeds(N, K)
+
+        for i in range(chain_length):
+            retain = i >= burn_in and (i - burn_in) % thinning == 0
+            Z_nk.zero_()
+            triton_gibbs_z(
+                phi32,
+                theta,
+                X32,
+                Z_nk,
+                Z_sum if retain else None,
+                next(seeds),
+                state_to_type=s2t_i32,
+                z_gt_mode=z_gt_only,
+                psi_mal=psi_mal32,
+            )
+            if conditional is None:
+                gammas = torch._standard_gamma(Z_nk.to(torch.float32) + alpha)
+                gamma_sum = gammas.sum(dim=1, keepdim=True)
+                theta.copy_(
+                    torch.where(gamma_sum > 0, gammas / gamma_sum.clamp(min=1e-30), 1.0 / K)
+                )
+            elif tau_has_free:
+                gammas = torch._standard_gamma(Z_nk[:, free_idx].to(torch.float32) + alpha)
+                gamma_sum = gammas.sum(dim=1, keepdim=True)
+                theta[:, free_idx] = torch.where(
+                    gamma_sum > 0,
+                    tau32 * gammas / gamma_sum.clamp(min=1e-30),
+                    tau32 / K_free,
+                )
+            else:
+                theta[:, free_idx] = 0.0
+            if retain:
+                theta64 = theta.to(sum_dtype)
+                theta_sum += theta64
+                theta2_sum += theta64**2
+                n_retained += 1
+
+        if n_retained == 0:
+            raise ValueError("Gibbs control retains no samples")
+        theta_mean = theta_sum / n_retained
+        theta_cv = (theta2_sum / n_retained - theta_mean**2).clamp(
+            min=0.0
+        ).sqrt() / theta_mean.clamp(min=1e-12)
+        if conditional is not None:
+            theta_cv[:, conditional[1]] = 0.0
+        Z_mean = None
+        if Z_sum is not None:
+            Z_sum.div_(n_retained)
+            if z_gt_only:
+                Z_mean = Z_sum.T.contiguous()  # (G, K) fp64
+            else:
+                Z_mean = Z_sum.to(dtype)
+            del Z_sum
+        return Z_mean, theta_mean.to(dtype), theta_cv.to(dtype)
+
+    def _gibbs_joint_merged_batch_triton(
+        X: "torch.Tensor",
+        phi: "torch.Tensor",
+        state_to_type: "torch.Tensor",
+        n_types: int,
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+    ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
+        Z_mean, theta_mean, theta_cv = _fused_gibbs_chain(
+            X,
+            phi,
+            chain_length,
+            burn_in,
+            thinning,
+            alpha,
+            accumulate_z=True,
+            state_to_type=state_to_type,
+            n_types=n_types,
+        )
+        assert Z_mean is not None
+        return Z_mean, theta_mean, theta_cv
+
+    def _gibbs_theta_tumor_batch_triton(
+        X: "torch.Tensor",
+        psi_mal: "torch.Tensor",
+        psi_env: "torch.Tensor",
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+    ) -> "tuple[torch.Tensor, torch.Tensor]":
+        _, theta_mean, theta_cv = _fused_gibbs_chain(
+            X,
+            psi_env,
+            chain_length,
+            burn_in,
+            thinning,
+            alpha,
+            accumulate_z=False,
+            psi_mal=psi_mal,
+        )
+        return theta_mean, theta_cv
+
+    def _gibbs_joint_conditional_stats_batch_triton(
+        X: "torch.Tensor",
+        phi: "torch.Tensor",
+        theta_fixed: "torch.Tensor",
+        fixed_mask: "torch.Tensor",
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+    ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
+        fixed_mask, free_idx, tau = _conditional_free_setup(X, phi, theta_fixed, fixed_mask)
+        Z_gt, theta_mean, theta_cv = _fused_gibbs_chain(
+            X,
+            phi,
+            chain_length,
+            burn_in,
+            thinning,
+            alpha,
+            accumulate_z=True,
+            conditional=(theta_fixed, fixed_mask, free_idx, tau),
+            z_gt_only=True,
+        )
+        assert Z_gt is not None
+        return Z_gt, theta_mean, theta_cv
+
+    def _gibbs_joint_batch_triton(
+        X: "torch.Tensor",
+        phi: "torch.Tensor",
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+    ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
+        Z_mean, theta_mean, theta_cv = _fused_gibbs_chain(
+            X, phi, chain_length, burn_in, thinning, alpha, accumulate_z=True
+        )
+        assert Z_mean is not None
+        return Z_mean, theta_mean, theta_cv
+
+    def _gibbs_theta_batch_triton(
+        X: "torch.Tensor",
+        phi: "torch.Tensor",
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+    ) -> "tuple[torch.Tensor, torch.Tensor]":
+        _, theta_mean, theta_cv = _fused_gibbs_chain(
+            X, phi, chain_length, burn_in, thinning, alpha, accumulate_z=False
+        )
+        return theta_mean, theta_cv
+
+    def _gibbs_joint_conditional_batch_triton(
+        X: "torch.Tensor",
+        phi: "torch.Tensor",
+        theta_fixed: "torch.Tensor",
+        fixed_mask: "torch.Tensor",
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+    ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
+        fixed_mask, free_idx, tau = _conditional_free_setup(X, phi, theta_fixed, fixed_mask)
+        Z_mean, theta_mean, theta_cv = _fused_gibbs_chain(
+            X,
+            phi,
+            chain_length,
+            burn_in,
+            thinning,
+            alpha,
+            accumulate_z=True,
+            conditional=(theta_fixed, fixed_mask, free_idx, tau),
+        )
+        assert Z_mean is not None
+        return Z_mean, theta_mean, theta_cv
+
+    def _gibbs_joint_batch(
+        X: "torch.Tensor",  # (N, G) float counts
+        phi: "torch.Tensor",  # (K, G)
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+        use_poisson: bool,
+        use_triton: bool = False,
+    ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
+        """Joint Gibbs (Z + theta) for all N samples in one batched pass.
+
+        ``use_triton=True`` routes the exact-multinomial path through the
+        fused kernel in ``triton_gibbs`` (same distribution, different RNG
+        stream); the Poisson path ignores it. The caller is responsible for
+        having checked ``triton_kernels_supported`` and float32.
+
+        Returns (Z_mean: (N,G,K), theta_mean: (N,K), theta_cv: (N,K)).
+        """
+        if use_triton and not use_poisson:
+            return _gibbs_joint_batch_triton(X, phi, chain_length, burn_in, thinning, alpha)
+        N, G = X.shape
+        K = phi.shape[0]
+        device, dtype = X.device, X.dtype
+        sum_dtype = torch.float64
+
+        theta = torch.full((N, K), 1.0 / K, device=device, dtype=dtype)
+        Z_sum = torch.zeros(N, G, K, device=device, dtype=sum_dtype)
+        theta_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        theta2_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        n_retained = 0
+
+        phi_T = phi.T  # (G, K) — reused every iteration
+        if use_poisson:
+            # ``torch.poisson`` has no ``out=``, so the branch below has to
+            # rebind ``Z_n`` every iteration; preallocating it here would hold a
+            # second ``(N, G, K)`` block live for nothing, and ``remaining`` /
+            # ``p_rem`` are exact-path scratch it never touches.
+            Z_n = remaining = p_rem = None
+        else:
+            Z_n = torch.empty(N, G, K, device=device, dtype=dtype)
+            remaining = torch.empty_like(X)
+            p_rem = torch.empty_like(X)
+
+        for i in range(chain_length):
+            if use_poisson:
+                # Stochastic Poisson Gibbs: same probabilities as exact Gibbs,
+                # but independent component draws relax the per-gene count sum.
+                # Both steps in place, for the reason documented on the exact
+                # path's ``probs /=`` in ``_gibbs_joint_iteration``: written out
+                # of place these allocated two further ``(N, G, K)`` tensors per
+                # iteration -- the normalized copy and the ``probs * X`` rate --
+                # which is one more than ``bytes_per_sample`` accounts for in
+                # ``run_all_joint``. Measured by allocator stats at N=128,
+                # G=8,000, K=40: **2.00 blocks live at the draw, now 1.00**
+                # (one block = 164 MB), plus the preallocation dropped above.
+                # Peak RSS cannot see this -- it spans ~190 MB run to run at
+                # this shape, wider than the block being removed. Values are
+                # unchanged: both are elementwise, so this is bit-for-bit, and
+                # the md5 of all three returns is identical across the change.
+                probs = phi_T.unsqueeze(0) * theta.unsqueeze(1)
+                probs /= probs.sum(dim=2, keepdim=True).clamp(min=1e-40)
+                probs *= X.unsqueeze(2)  # now a rate, not a probability
+                Z_n = torch.poisson(probs)
+                del probs  # or it stays live across the accumulate below
+                Z_nk = Z_n.sum(dim=1)  # (N, K)
+                gammas = torch._standard_gamma(Z_nk + alpha)
+                theta = gammas / gammas.sum(dim=1, keepdim=True)
+            else:
+                _gibbs_joint_iteration(phi_T, X, alpha, theta, Z_n, remaining, p_rem)
+
+            if i >= burn_in and (i - burn_in) % thinning == 0:
+                # NOT ``Z_sum += Z_n.to(sum_dtype)``: that materialized a full
+                # ``(N, G, K)`` float64 copy of ``Z_n`` on every retained
+                # iteration -- 1.59 GB at the GBM cell-state shape (N=169,
+                # G=16,145, K=73), the single largest allocation in the call and
+                # the reason measured peak VRAM ran ~1.5x over
+                # ``bytes_per_sample``'s estimate. ``add_`` promotes
+                # float32 -> float64 inside the kernel, so the accumulation is
+                # still exact in fp64 with no temporary.
+                Z_sum.add_(Z_n)
+                theta_sum += theta.to(sum_dtype)
+                theta2_sum += (theta**2).to(sum_dtype)
+                n_retained += 1
+
+        theta_mean = theta_sum / n_retained
+        theta_cv = (theta2_sum / n_retained - theta_mean**2).clamp(
+            min=0.0
+        ).sqrt() / theta_mean.clamp(min=1e-12)
+        # **The return expression, not the sampling loop, was the VRAM peak.**
+        # ``(Z_sum / n_retained).to(dtype)`` builds an fp64 quotient *and* the
+        # cast result while ``Z_sum`` and ``Z_n`` are both still live: four
+        # ``(N, G, K)`` tensors at once. At the GBM cell-state shape (N=169,
+        # G=16,145, K=73) that measured 4,819 MB against a 3,187 MB loop
+        # working set -- and 3,187 MB is exactly what ``bytes_per_sample``
+        # predicts, so the estimate was right and only this tail overshot it.
+        # Dropping the per-iteration buffers first and dividing in place keeps
+        # the tail (fp64 accumulator + cast result) below the loop's own peak.
+        del Z_n, remaining, p_rem
+        Z_sum.div_(n_retained)
+        Z_mean = Z_sum.to(dtype)
+        del Z_sum
+        return Z_mean, theta_mean.to(dtype), theta_cv.to(dtype)
+
+    def _gibbs_theta_batch(
+        X: "torch.Tensor",
+        phi: "torch.Tensor",
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+        use_poisson: bool,
+        use_triton: bool = False,
+    ) -> "tuple[torch.Tensor, torch.Tensor]":
+        """Theta-only Gibbs for all N samples (final pass; Z not accumulated).
+
+        See ``_broadcast_phi_T`` for the shared-vs-per-sample ``phi`` shapes.
+        ``use_triton`` as in ``_gibbs_joint_batch``; both phi shapes are
+        supported by the fused kernel.
+
+        Returns (theta_mean: (N,K), theta_cv: (N,K)).
+        """
+        if use_triton and not use_poisson:
+            return _gibbs_theta_batch_triton(X, phi, chain_length, burn_in, thinning, alpha)
+        N, G = X.shape
+        K = phi.shape[-2]
+        device, dtype = X.device, X.dtype
+        sum_dtype = torch.float64
+
+        theta = torch.full((N, K), 1.0 / K, device=device, dtype=dtype)
+        theta_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        theta2_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        n_retained = 0
+
+        phi_T = _broadcast_phi_T(phi)
+        if use_poisson:
+            remaining = p_rem = Z_nk = None
+        else:
+            remaining = torch.empty_like(X)
+            p_rem = torch.empty_like(X)
+            Z_nk = torch.empty(N, K, device=device, dtype=dtype)
+
+        for i in range(chain_length):
+            probs = phi_T * theta.unsqueeze(1)  # (N, G, K)
+            probs /= probs.sum(dim=2, keepdim=True).clamp(min=1e-40)
+
+            if use_poisson:
+                probs *= X.unsqueeze(2)
+                Z_nk = torch.poisson(probs).sum(dim=1)
+                del probs
+            else:
+                assert remaining is not None and p_rem is not None and Z_nk is not None
+                # Only accumulate Z_nk (K,) per sample — skip full (N,G,K) Z_n
+                remaining.copy_(X)
+                p_rem.fill_(1.0)
+                Z_nk.zero_()
+                for k in range(K - 1):
+                    pk = (probs[:, :, k] / p_rem.clamp(min=1e-40)).clamp(0.0, 1.0)
+                    draws = torch.binomial(remaining, pk)  # (N, G)
+                    Z_nk[:, k] = draws.sum(dim=1)
+                    remaining -= draws
+                    p_rem -= probs[:, :, k]
+                Z_nk[:, K - 1] = remaining.sum(dim=1)
+                del probs
+
+            gammas = torch._standard_gamma(Z_nk + alpha)
+            theta = gammas / gammas.sum(dim=1, keepdim=True)
+
+            if i >= burn_in and (i - burn_in) % thinning == 0:
+                theta_sum += theta.to(sum_dtype)
+                theta2_sum += (theta**2).to(sum_dtype)
+                n_retained += 1
+
+        theta_mean = theta_sum / n_retained
+        theta_cv = (theta2_sum / n_retained - theta_mean**2).clamp(
+            min=0.0
+        ).sqrt() / theta_mean.clamp(min=1e-12)
+        return theta_mean.to(dtype), theta_cv.to(dtype)
+
+    def _gibbs_joint_conditional_batch(
+        X: "torch.Tensor",  # (N, G)
+        phi: "torch.Tensor",  # (K, G)
+        theta_fixed: "torch.Tensor",  # (N, K)
+        fixed_mask: "torch.Tensor",  # (K,)
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+        use_poisson: bool,
+        use_triton: bool = False,
+    ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
+        """Embedding E-step: joint Gibbs with ``theta[:, fixed_mask]`` pinned.
+
+        ``use_triton`` as in ``_gibbs_joint_batch``.
+        """
+        if use_triton and not use_poisson:
+            return _gibbs_joint_conditional_batch_triton(
+                X, phi, theta_fixed, fixed_mask, chain_length, burn_in, thinning, alpha
+            )
+        fixed_mask, free_idx, tau = _conditional_free_setup(X, phi, theta_fixed, fixed_mask)
+        N, G = X.shape
+        K = phi.shape[0]
+        K_free = free_idx.numel()
+        device, dtype = X.device, X.dtype
+        sum_dtype = torch.float64
+        # tau is fixed for the whole chain, so this check is loop-invariant —
+        # hoisted here to avoid a device sync on every iteration.
+        tau_has_free = bool(tau.max().item() > 0.0)
+
+        theta = torch.zeros(N, K, device=device, dtype=dtype)
+        theta[:, fixed_mask] = theta_fixed[:, fixed_mask]
+        theta[:, free_idx] = tau.unsqueeze(1) / K_free
+        Z_sum = torch.zeros(N, G, K, device=device, dtype=sum_dtype)
+        theta_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        theta2_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        n_retained = 0
+
+        phi_T = phi.T
+        if use_poisson:
+            Z_n = remaining = p_rem = None
+        else:
+            Z_n = torch.empty(N, G, K, device=device, dtype=dtype)
+            remaining = torch.empty_like(X)
+            p_rem = torch.empty_like(X)
+
+        for i in range(chain_length):
+            probs = phi_T.unsqueeze(0) * theta.unsqueeze(1)
+            # In place: one (N, G, K) allocation per iteration, not two.
+            probs.div_(probs.sum(dim=2, keepdim=True).clamp(min=1e-40))
+
+            if use_poisson:
+                probs.mul_(X.unsqueeze(2))
+                Z_n = torch.poisson(probs)
+                del probs
+            else:
+                assert Z_n is not None and remaining is not None and p_rem is not None
+                Z_n.zero_()
+                remaining.copy_(X)
+                p_rem.fill_(1.0)
+                for k in range(K - 1):
+                    pk = (probs[:, :, k] / p_rem.clamp(min=1e-40)).clamp(0.0, 1.0)
+                    draws = torch.binomial(remaining, pk)
+                    Z_n[:, :, k] = draws
+                    remaining -= draws
+                    p_rem -= probs[:, :, k]
+                Z_n[:, :, K - 1] = remaining
+                del probs
+
+            if tau_has_free:
+                Z_free = Z_n[:, :, free_idx].sum(dim=1)
+                gammas = torch._standard_gamma(Z_free + alpha)
+                gamma_sum = gammas.sum(dim=1, keepdim=True)
+                theta_free = torch.where(
+                    gamma_sum > 0,
+                    tau.unsqueeze(1) * gammas / gamma_sum.clamp(min=1e-40),
+                    tau.unsqueeze(1) / K_free,
+                )
+                theta[:, free_idx] = theta_free
+            else:
+                theta[:, free_idx] = 0.0
+            # theta[:, fixed_mask] is set once before the loop and never
+            # touched here, so re-asserting it every iteration is dead code —
+            # and boolean-mask indexing is a costly GPU sync (torch.nonzero()
+            # under the hood), especially expensive on MPS.
+
+            if i >= burn_in and (i - burn_in) % thinning == 0:
+                # NOT ``Z_sum += Z_n.to(sum_dtype)``: that materialized a full
+                # ``(N, G, K)`` float64 copy of ``Z_n`` on every retained
+                # iteration -- 1.59 GB at the GBM cell-state shape (N=169,
+                # G=16,145, K=73), the single largest allocation in the call and
+                # the reason measured peak VRAM ran ~1.5x over
+                # ``bytes_per_sample``'s estimate. ``add_`` promotes
+                # float32 -> float64 inside the kernel, so the accumulation is
+                # still exact in fp64 with no temporary.
+                Z_sum.add_(Z_n)
+                theta_sum += theta.to(sum_dtype)
+                theta2_sum += (theta**2).to(sum_dtype)
+                n_retained += 1
+
+        if n_retained == 0:
+            raise ValueError("Gibbs control retains no samples")
+        theta_mean = theta_sum / n_retained
+        theta_cv = (theta2_sum / n_retained - theta_mean**2).clamp(
+            min=0.0
+        ).sqrt() / theta_mean.clamp(min=1e-12)
+        theta_cv[:, fixed_mask] = 0.0
+        # **The return expression, not the sampling loop, was the VRAM peak.**
+        # ``(Z_sum / n_retained).to(dtype)`` builds an fp64 quotient *and* the
+        # cast result while ``Z_sum`` and ``Z_n`` are both still live: four
+        # ``(N, G, K)`` tensors at once. At the GBM cell-state shape (N=169,
+        # G=16,145, K=73) that measured 4,819 MB against a 3,187 MB loop
+        # working set -- and 3,187 MB is exactly what ``bytes_per_sample``
+        # predicts, so the estimate was right and only this tail overshot it.
+        # Dropping the per-iteration buffers first and dividing in place keeps
+        # the tail (fp64 accumulator + cast result) below the loop's own peak.
+        del Z_n, remaining, p_rem
+        Z_sum.div_(n_retained)
+        Z_mean = Z_sum.to(dtype)
+        del Z_sum
+        return Z_mean, theta_mean.to(dtype), theta_cv.to(dtype)
+
+
+# ---------------------------------------------------------------------------
+# Backend class
+# ---------------------------------------------------------------------------
+
+

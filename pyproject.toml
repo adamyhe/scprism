@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scprism"
+version = "0.1.0"
+description = "scprism: Bayesian cell type deconvolution for bulk RNA-seq"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "joblib>=1.3",
+    "pandas>=2.0",
+    "tqdm>=4.66",
+    "numba>=0.58",
+    "scikit-learn>=1.3",
+    "threadpoolctl>=3.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/adamyhe/scprism"
+Repository = "https://github.com/adamyhe/scprism"
+Issues = "https://github.com/adamyhe/scprism/issues"
+
+[project.optional-dependencies]
+torch = ["torch>=2.1"]
+
+[dependency-groups]
+dev = [
+    "pytest>=7",
+    "pytest-cov",
+    "ruff",
+    "mypy",
+    "pre-commit",
+    "matplotlib>=3.7",
+    # Notebook kernel for the tutorials under notebooks/ (VS Code, JupyterLab).
+    # uv virtualenvs have no pip, so editors cannot install this on demand.
+    "ipykernel>=6",
+    # tqdm's notebook progress bars need this, or every progress=True cell logs
+    # "TqdmWarning: IProgress not found" and falls back to text bars.
+    "ipywidgets>=8",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+scprism = ["data/*.gz"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not slow and not fullequiv'"
+markers = [
+    "slow: nightly CI equivalence tests (subsampled GBM data, ~5 min)",
+    "fullequiv: full 169-sample equivalence tests — manual run only (~15-30 min)",
+    "torch: requires torch extra",
+    "embedding: tumor embedding tests",
+]
+
+[tool.ruff]
+src = ["src"]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/scprism/sampler/torch_backend.py" = ["F401"]
+
+[tool.mypy]
+mypy_path = "src"
+strict = true
+ignore_missing_imports = true

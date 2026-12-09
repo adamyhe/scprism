@@ -1,0 +1,1088 @@
+"""PyTorch sampler backends batched over samples, genes, and components.
+
+Requires the ``torch`` optional dependency::
+
+    python -m pip install 'scprism[torch]'
+
+The Torch backends process all N bulk samples as a single batched tensor,
+exposing parallelism across samples, genes, and components.  They are useful for
+GPU runs and for CPU comparisons against NumPy implementations.
+
+TorchGibbsBackend
+-----------------
+Batched Gibbs sampling for BayesPrism, with a fused Triton exact-multinomial
+kernel on NVIDIA CUDA (compute capability >= 7.0, float32) and an optional
+Poisson allocation approximation. ``torch.compile`` is supported, but left
+opt-in because its startup cost can dominate stochastic kernels.
+
+TorchInstaPrismBackend
+----------------------
+Uses the InstaPrism fixed-point update with a positive-offset reference matrix.
+It returns expected allocations for workflow compatibility and NaN ``theta_cv``
+because InstaPrism is a point estimator rather than a posterior approximation.
+
+The deterministic backend keeps the convergence flag on the device and reads it
+back only every ``check_every`` iterations — 10 on GPUs, 1 on CPU — freezing
+updates after the first converging iteration so the result matches checking
+every iteration. For maximum GPU throughput, cap ``max_iter`` and set
+``tol=0.0`` to skip convergence checks entirely.
+
+Reproducibility note (Gibbs)
+-----------------------------
+A single ``torch.manual_seed`` governs the entire batch, so results are
+reproducible given the same seed and batch size. Draws are not reproducible
+per-sample when the batch size changes.
+
+Device support
+--------------
+CUDA and ROCm (AMD) GPUs: ``device="cuda"`` (the default when a GPU is
+detected) works for both ``TorchGibbsBackend`` and ``TorchInstaPrismBackend``.
+
+Apple GPUs via MPS: ``device="mps"`` is supported for ``TorchInstaPrismBackend``
+(auto-detected after CUDA when no ``device`` is given), using a float32 default
+since MPS has no float64 support. ``TorchGibbsBackend`` does **not** support
+MPS because ``torch.poisson``, ``torch.binomial``, and ``torch._standard_gamma``
+are unimplemented on MPS.
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+import warnings
+from collections import OrderedDict
+from collections.abc import Iterator, Sequence
+from types import SimpleNamespace
+from typing import Any, Callable, cast
+
+import numpy as np
+
+from ._torch_chunking import (
+    _chunk_bounds,
+    _combine_chunk_outputs,
+    _run_pipelined,
+    _static_chunk_size,
+    _validate_chunk_size,
+)
+from ._torch_device import (
+    _cuda_arch_supported,
+    _default_check_every,
+    _validate_cuda_device,
+    cuda_is_available,
+    mps_is_available,
+)
+from ._torch_optional import _TORCH_AVAILABLE, require_torch, torch
+from .protocol import (
+    InferenceOptions,
+    NormalizedInferenceOptions,
+    SamplerResult,
+    dense_rows,
+    normalize_deterministic_options,
+    normalize_gibbs_options,
+)
+
+# Compatibility re-export surface for helpers split out into private modules.
+if _TORCH_AVAILABLE:
+    from ._torch_chunking import (
+        _DEFAULT_CHUNK_BYTES,
+        _auto_chunk_size,
+    )
+    from ._torch_deterministic_kernels import (
+        _compiled_inner_fns,
+        _instaprism_joint_conditional_torch,
+        _instaprism_joint_torch,
+        _instaprism_phi_torch,
+        _instaprism_stats_torch,
+        _instaprism_theta_torch,
+        _instaprism_theta_tumor_torch,
+        _instaprism_theta_values_torch,
+        _instaprism_tumor_offset,
+        _live_gene_index,
+        _mask_zero_mass_genes,
+        _shared_phi_step,
+        _tumor_eta_theta_torch,
+        _tumor_step,
+        _zero_mass_genes,
+    )
+    from ._torch_device import (
+        _broadcast_phi_T,
+        _denom_floor,
+        _iterate_fixed_point,
+        _numpy_dtype,
+        _StopRule,
+    )
+    from ._torch_gibbs_kernels import (
+        _conditional_free_setup,
+        _gibbs_joint_batch,
+        _gibbs_joint_conditional_batch,
+        _gibbs_joint_conditional_stats_batch_triton,
+        _gibbs_joint_iteration,
+        _gibbs_joint_merged_batch_triton,
+        _gibbs_theta_batch,
+        _gibbs_theta_tumor_batch_triton,
+    )
+    from ._torch_z_stats import (
+        _deterministic_z_ngk,
+        _expected_z_merged_torch,
+        _expected_z_stats_torch,
+        _merged_z_device_chunks,
+    )
+    from .triton_kernels import (
+        triton_batch_size_supported,
+        triton_fused_z,
+        triton_kernels_supported,
+        triton_shape_supported,
+    )
+
+    _MAX_PINNED_CACHE_ENTRIES = 8
+
+    _PinnedCache = (
+        "OrderedDict[tuple[tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.cuda.Event]]"
+    )
+
+    def _stage_to_device(
+        pinned_cache: "OrderedDict[tuple[tuple[int, ...], Any], tuple[Any, Any]]",
+        arr: np.ndarray,
+        device: "torch.device",
+        dtype: "torch.dtype",
+    ) -> "torch.Tensor":
+        """Upload ``arr`` to ``device`` via a bounded LRU cache of pinned buffers on CUDA."""
+        cpu = torch.as_tensor(arr, dtype=dtype)
+        if device.type != "cuda":
+            return cpu.to(device)
+        key = (tuple(cpu.shape), cpu.dtype)
+        cached = pinned_cache.get(key)
+        if cached is None:
+            while len(pinned_cache) >= _MAX_PINNED_CACHE_ENTRIES:
+                _, (_, old_event) = pinned_cache.popitem(last=False)
+                old_event.synchronize()
+            pinned = torch.empty_like(cpu, pin_memory=True)
+            event = torch.cuda.Event()
+        else:
+            pinned, event = cached
+            pinned_cache.move_to_end(key)
+            # Don't overwrite the buffer until the previous H2D copy has read it.
+            event.synchronize()
+        pinned.copy_(cpu)
+        device_tensor = pinned.to(device, non_blocking=True)
+        event.record()
+        pinned_cache[key] = (pinned, event)
+        return device_tensor
+
+    def _is_rocm() -> bool:
+        """Whether this torch build targets ROCm (HIP) rather than NVIDIA CUDA."""
+        return getattr(torch.version, "hip", None) is not None
+
+
+class TorchGibbsBackend:
+    """PyTorch Gibbs backend — batches all N samples for GPU acceleration.
+
+    Parameters
+    ----------
+    device:
+        PyTorch device string.  Defaults to ``"cuda"`` when CUDA (including
+        ROCm) is available, otherwise ``"cpu"``. ``"mps"`` is not supported —
+        see the module-level "Device support" note — and raises ``ValueError``
+        if requested.
+    dtype:
+        Tensor dtype.  Defaults to ``torch.float32`` on CUDA (faster on GPU),
+        ``torch.float64`` on CPU (matches NumPy/Numba precision).
+    compile:
+        Wrap chain functions with ``torch.compile`` for op fusion (default
+        False). Ignored on PyTorch < 2.0. The first call can incur a large
+        compilation delay.
+    use_triton:
+        Whether to use the fused Triton exact-multinomial kernel
+        (``sampler/triton_gibbs.py``) for the exact allocation sampler. One
+        launch per iteration instead of K-1 sequential ``torch.binomial``
+        calls, and no ``(N, G, K)`` per-iteration buffers: measured 5.3x per
+        iteration at the GBM cell-state shape on an RTX 3080. Draws have the
+        same distribution as the torch path but a different RNG stream, so
+        results match statistically, not bitwise -- a fixed ``seed`` gives
+        different numbers on the two paths. Covers the joint, theta-only, and
+        conditional (tumor embedding E-step) chains;
+        ``allocation_sampler="poisson"`` is unaffected.
+
+        ``None`` (default) uses it whenever it is supported -- Triton on an
+        NVIDIA CUDA device with compute capability >= 7.0, float32, and
+        ``compile=False`` -- and silently uses the torch path otherwise. ROCm
+        is excluded from the automatic choice because the kernel's
+        precision-critical math is untested there. ``True`` requests it
+        explicitly (ROCm included) and warns when it falls back; ``False``
+        always uses the torch path, which reproduces seeded results from
+        before the kernel existed. ``uses_triton`` reports which path runs.
+    """
+
+    def __init__(
+        self,
+        device: str | None = None,
+        dtype: "torch.dtype | None" = None,
+        compile: bool = False,
+        use_triton: bool | None = None,
+    ) -> None:
+        require_torch("TorchGibbsBackend")
+        if device is not None and torch.device(device).type == "mps":
+            raise ValueError(
+                "TorchGibbsBackend does not support device='mps': its Gibbs "
+                "chain depends on torch.poisson, torch.binomial, and "
+                "torch._standard_gamma, none of which have MPS kernels in "
+                "current PyTorch releases. Use TorchInstaPrismBackend for Apple "
+                "GPU acceleration instead."
+            )
+        self.device = torch.device(device or ("cuda" if cuda_is_available() else "cpu"))
+        _validate_cuda_device(self.device)
+        if dtype is None:
+            self.dtype = torch.float32 if self.device.type == "cuda" else torch.float64
+        else:
+            self.dtype = dtype
+
+        _compile = compile and hasattr(torch, "compile")
+        self._use_triton = False
+        if use_triton is not False:
+            reason = None
+            if _compile:
+                reason = "compile=True was also requested"
+            elif not triton_kernels_supported(self.device):
+                reason = "it needs Triton on a CUDA device with compute capability >= 7.0"
+            elif self.dtype != torch.float32:
+                reason = f"it computes in float32, not {self.dtype}"
+            elif use_triton is None and _is_rocm():
+                reason = "it is untested on ROCm"
+            if reason is None:
+                self._use_triton = True
+            elif use_triton:
+                warnings.warn(
+                    f"TorchGibbsBackend(use_triton=True) falls back to the torch path: {reason}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        if _compile:
+            self._joint_fn = torch.compile(_gibbs_joint_batch)
+            self._theta_fn = torch.compile(_gibbs_theta_batch)
+        elif self._use_triton:
+            self._joint_fn = functools.partial(_gibbs_joint_batch, use_triton=True)
+            self._theta_fn = functools.partial(_gibbs_theta_batch, use_triton=True)
+        else:
+            self._joint_fn = _gibbs_joint_batch
+            self._theta_fn = _gibbs_theta_batch
+        self._conditional_cache: dict[str, "tuple[np.ndarray, torch.Tensor]"] = {}
+        self._pinned_cache: OrderedDict[
+            "tuple[tuple[int, ...], torch.dtype]", "tuple[torch.Tensor, torch.cuda.Event]"
+        ] = OrderedDict()
+
+    @property
+    def uses_triton(self) -> bool:
+        """Whether this backend dispatches to its Triton kernels."""
+        return self._use_triton
+
+    def _to(self, arr: np.ndarray) -> "torch.Tensor":
+        return _stage_to_device(self._pinned_cache, arr, self.device, self.dtype)
+
+    def _to_cached(self, arr: np.ndarray, key: str) -> "torch.Tensor":
+        """Reuse a device tensor when the exact same array object recurs.
+
+        Callers such as ``learn_embedding``'s EM loop invoke
+        ``run_all_joint_conditional`` with the same mixture/theta_fixed array
+        objects across many cycles; caching by identity avoids re-transferring
+        them to device every call.
+        """
+        cached = self._conditional_cache.get(key)
+        if cached is not None and cached[0] is arr:
+            return cached[1]
+        tensor = self._to(arr)
+        self._conditional_cache[key] = (arr, tensor)
+        return tensor
+
+    def normalize_options(self, options: InferenceOptions | None) -> NormalizedInferenceOptions:
+        normalized = normalize_gibbs_options(
+            options,
+            backend_name=type(self).__name__,
+            extra_defaults={"chunk_size": None},
+        )
+        normalized["chunk_size"] = _validate_chunk_size(normalized["chunk_size"])
+        return normalized
+
+    def _seed(self, control: SimpleNamespace) -> None:
+        if control.seed is not None:
+            torch.manual_seed(control.seed)
+            if self.device.type == "cuda":
+                torch.cuda.manual_seed_all(control.seed)
+
+    @torch.inference_mode()
+    def sample_joint(
+        self,
+        X_n: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+    ) -> SamplerResult:
+        control = SimpleNamespace(**self.normalize_options(options))
+        allocation_sampler = control.allocation_sampler
+        self._seed(control)
+        X = self._to(X_n).unsqueeze(0)  # (1, G)
+        phi_t = self._to(phi)
+        Z, theta, theta_cv = self._joint_fn(
+            X,
+            phi_t,
+            control.chain_length,
+            control.burn_in,
+            control.thinning,
+            control.alpha,
+            allocation_sampler == "poisson",
+        )
+        return SamplerResult(
+            Z=Z.squeeze(0).cpu().numpy().astype(np.float64),
+            theta=theta.squeeze(0).cpu().numpy().astype(np.float64),
+            theta_cv=theta_cv.squeeze(0).cpu().numpy().astype(np.float64),
+            elbo_constant=0.0,
+        )
+
+    @torch.inference_mode()
+    def sample_theta_only(
+        self,
+        X_n: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+    ) -> SamplerResult:
+        control = SimpleNamespace(**self.normalize_options(options))
+        allocation_sampler = control.allocation_sampler
+        self._seed(control)
+        X = self._to(X_n).unsqueeze(0)  # (1, G)
+        phi_t = self._to(phi)
+        G, K = phi.shape[1], phi.shape[0]
+        theta, theta_cv = self._theta_fn(
+            X,
+            phi_t,
+            control.chain_length,
+            control.burn_in,
+            control.thinning,
+            control.alpha,
+            allocation_sampler == "poisson",
+        )
+        return SamplerResult(
+            Z=np.zeros((G, K), dtype=np.float64),
+            theta=theta.squeeze(0).cpu().numpy().astype(np.float64),
+            theta_cv=theta_cv.squeeze(0).cpu().numpy().astype(np.float64),
+            elbo_constant=0.0,
+        )
+
+    def sample_joint_conditional(
+        self,
+        X_n: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        theta_fixed: np.ndarray,
+        fixed_mask: np.ndarray,
+    ) -> SamplerResult:
+        Z, theta, theta_cv, _ = self.run_all_joint_conditional(
+            np.asarray(X_n, dtype=np.float64)[None, :],
+            phi,
+            options,
+            np.asarray(theta_fixed, dtype=np.float64)[None, :],
+            fixed_mask,
+            n_jobs=1,
+        )
+        return SamplerResult(
+            Z=Z[0],
+            theta=theta[0],
+            theta_cv=theta_cv[0],
+            elbo_constant=0.0,
+        )
+
+    @torch.inference_mode()
+    def run_all_joint(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        control = SimpleNamespace(**self.normalize_options(options))
+        allocation_sampler = control.allocation_sampler
+        self._seed(control)  # once for the whole call, not per chunk
+        N = X.shape[0]
+        K, G = phi.shape
+        phi_t = self._to(phi)
+        itemsize = torch.finfo(self.dtype).bits // 8
+        # Per-iteration working tensors (probs, Z_n, remaining, p_rem) at
+        # compute dtype, plus the fp64 running-sum accumulators (Tier 1 item
+        # 4) which are always float64 regardless of compute dtype.
+        bytes_per_sample = 2.0 * K * G * itemsize + 8.0 * K * G
+        if self._use_triton and allocation_sampler != "poisson":
+            # Fused path: no per-iteration (N, G, K) buffers; the fp64 Z_sum
+            # plus its compute-dtype cast at return are the only ones.
+            bytes_per_sample = 8.0 * K * G + K * G * itemsize
+        chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
+
+        def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            X_t = self._to(dense_rows(X, start, end))
+            Z_NGK, theta_NK, theta_cv_NK = self._joint_fn(
+                X_t,
+                phi_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+                allocation_sampler == "poisson",
+            )
+            return (
+                Z_NGK.cpu().numpy().astype(np.float64),
+                theta_NK.cpu().numpy().astype(np.float64),
+                theta_cv_NK.cpu().numpy().astype(np.float64),
+            )
+
+        pieces = [_run_chunk(start, end) for start, end in _chunk_bounds(N, chunk_size)]
+        Z_NGK, theta_NK, theta_cv_NK = _combine_chunk_outputs(
+            pieces, ("concat", "concat", "concat")
+        )
+        return Z_NGK, theta_NK, theta_cv_NK, 0.0
+
+    @torch.inference_mode()
+    def run_all_joint_merged(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        state_to_type: np.ndarray,
+        n_types: int,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Joint Gibbs accumulating cell-type ``Z`` ``(N, G, T)`` directly.
+
+        When the fused Triton exact kernel is active, each draw maps straight
+        into ``Z_sum`` of shape ``(N, G, n_types)`` so the 12x larger
+        ``(N, G, K_state)`` block never exists in VRAM or host RAM.
+        """
+        control = SimpleNamespace(**self.normalize_options(options))
+        allocation_sampler = control.allocation_sampler
+        if not (self._use_triton and allocation_sampler != "poisson"):
+            raise RuntimeError(
+                "run_all_joint_merged is only supported on the fused Triton exact Gibbs path"
+            )
+        self._seed(control)
+        N = X.shape[0]
+        _, G = phi.shape
+        phi_t = self._to(phi)
+        s2t_t = torch.as_tensor(state_to_type, dtype=torch.int32, device=self.device)
+        itemsize = torch.finfo(self.dtype).bits // 8
+        bytes_per_sample = (8.0 + itemsize) * float(n_types) * G + 2.0 * G * itemsize
+        chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
+
+        Z_out = np.empty((N, G, n_types), dtype=np.float64)
+        K = phi.shape[0]
+        theta_out = np.empty((N, K), dtype=np.float64)
+        cv_out = np.empty((N, K), dtype=np.float64)
+        for start, end in _chunk_bounds(N, chunk_size):
+            X_t = self._to(dense_rows(X, start, end))
+            Z_NGT, theta_NK, theta_cv_NK = _gibbs_joint_merged_batch_triton(
+                X_t,
+                phi_t,
+                s2t_t,
+                n_types,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+            )
+            Z_out[start:end] = Z_NGT.cpu().numpy()
+            theta_out[start:end] = theta_NK.cpu().numpy()
+            cv_out[start:end] = theta_cv_NK.cpu().numpy()
+        return Z_out, theta_out, cv_out, 0.0
+
+    @torch.inference_mode()
+    def run_all_theta_only(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        control = SimpleNamespace(**self.normalize_options(options))
+        allocation_sampler = control.allocation_sampler
+        self._seed(control)  # once for the whole call, not per chunk
+        N = X.shape[0]
+        K, G = phi.shape
+        phi_t = self._to(phi)
+        itemsize = torch.finfo(self.dtype).bits // 8
+        # Theta-only keeps no (N, G, K) fp64 Z_sum accumulator; only probs
+        # (plus one transient in non-Triton Poisson mode) is (K, G) per sample.
+        bytes_per_sample = 2.0 * K * G * itemsize
+        if self._use_triton and allocation_sampler != "poisson":
+            # Fused theta-only path keeps nothing (N, G, K)-shaped: X plus its
+            # float32 copy is the per-sample footprint.
+            bytes_per_sample = 2.0 * G * itemsize
+        chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
+
+        def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+            X_t = self._to(dense_rows(X, start, end))
+            theta_NK, theta_cv_NK = self._theta_fn(
+                X_t,
+                phi_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+                allocation_sampler == "poisson",
+            )
+            return (
+                theta_NK.cpu().numpy().astype(np.float64),
+                theta_cv_NK.cpu().numpy().astype(np.float64),
+            )
+
+        pieces = [_run_chunk(start, end) for start, end in _chunk_bounds(N, chunk_size)]
+        return cast(
+            "tuple[np.ndarray, np.ndarray]",
+            _combine_chunk_outputs(pieces, ("concat", "concat")),
+        )
+
+    @torch.inference_mode()
+    def run_all_theta_only_tumor(
+        self,
+        mixture: np.ndarray,
+        psi_mal: np.ndarray,
+        psi_env: np.ndarray,
+        options: InferenceOptions,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Batched tumor-mode final theta pass, chunked over N.
+
+        Tumor mode's per-sample reference is ``[psi_mal[n]; psi_env]``, with
+        genes that are all-zero across that stacked reference excluded from
+        the sample's likelihood. The naive per-sample gene mask produces a
+        ragged shape per sample, which defeats batching; instead, this zeros
+        the excluded genes' bulk counts while keeping the full gene axis for
+        every sample. A Gibbs draw with ``X_ng == 0`` always contributes zero
+        counts regardless of ``phi_ng``, so this is exactly equivalent to
+        dropping the gene for that sample only, and lets every sample share
+        one ``(N, G)`` count tensor and one ``(N, K, G)`` reference tensor —
+        or, chunked here, one ``(chunk_size, G)``/``(chunk_size, K, G)`` pair
+        per chunk, rebuilt from a slice of ``psi_mal``/``mixture`` each time
+        since ``psi_mal`` genuinely varies per sample.
+
+        Chunking changes the exact Gibbs draw sequence vs. one unchunked
+        call (the RNG is seeded once here, before the chunk loop, but a
+        different-sized batch consumes randomness in a different order) —
+        the same class of batch-size-dependent reproducibility caveat this
+        backend already documents, not a statistical validity issue, since
+        each sample's chain is independent of every other sample's.
+        """
+        control = SimpleNamespace(**self.normalize_options(options))
+        allocation_sampler = control.allocation_sampler
+        self._seed(control)  # once for the whole call, not per chunk
+        N, G = mixture.shape
+        K_env = psi_env.shape[0]
+        K = K_env + 1
+        psi_env_t = self._to(psi_env)  # (K_env, G), shared across chunks
+        env_has_mass = psi_env_t.amax(dim=0) > 0  # (G,)
+        itemsize = torch.finfo(self.dtype).bits // 8
+        use_fused_tumor = self._use_triton and allocation_sampler != "poisson"
+        # Fused tumor path reads psi_mal (n, G) + shared psi_env (K_env, G)
+        # directly without materializing (n, K, G) phi_t.
+        bytes_per_sample = (
+            3.0 * G * itemsize if use_fused_tumor else (3.0 * K * G * itemsize)
+        )
+        chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
+
+        def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+            n = end - start
+            X_t = self._to(dense_rows(mixture, start, end))  # (n, G)
+            psi_mal_t = self._to(psi_mal[start:end])  # (n, G)
+            nonzero = (psi_mal_t > 0) | env_has_mass  # (n, G)
+            X_t = torch.where(nonzero, X_t, torch.zeros_like(X_t))
+            if use_fused_tumor:
+                theta_NK, theta_cv_NK = _gibbs_theta_tumor_batch_triton(
+                    X_t,
+                    psi_mal_t,
+                    psi_env_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                )
+            else:
+                phi_t = torch.cat(
+                    [psi_mal_t.unsqueeze(1), psi_env_t.unsqueeze(0).expand(n, -1, -1)],
+                    dim=1,
+                )  # (n, K, G)
+                theta_NK, theta_cv_NK = self._theta_fn(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    allocation_sampler == "poisson",
+                )
+            return (
+                theta_NK.cpu().numpy().astype(np.float64),
+                theta_cv_NK.cpu().numpy().astype(np.float64),
+            )
+
+        pieces = [_run_chunk(start, end) for start, end in _chunk_bounds(N, chunk_size)]
+        return cast(
+            "tuple[np.ndarray, np.ndarray]",
+            _combine_chunk_outputs(pieces, ("concat", "concat")),
+        )
+
+    @torch.inference_mode()
+    def run_all_joint_conditional(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        theta_fixed: np.ndarray,
+        fixed_mask: np.ndarray,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        control = SimpleNamespace(**self.normalize_options(options))
+        allocation_sampler = control.allocation_sampler
+        self._seed(control)
+        X_t = self._to_cached(X, "X")
+        phi_t = self._to(phi)
+        theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
+        fixed_mask_t = torch.as_tensor(fixed_mask, dtype=torch.bool, device=self.device)
+        Z_NGK, theta_NK, theta_cv_NK = _gibbs_joint_conditional_batch(
+            X_t,
+            phi_t,
+            theta_fixed_t,
+            fixed_mask_t,
+            control.chain_length,
+            control.burn_in,
+            control.thinning,
+            control.alpha,
+            allocation_sampler == "poisson",
+            use_triton=self._use_triton,
+        )
+        return (
+            Z_NGK.cpu().numpy().astype(np.float64),
+            theta_NK.cpu().numpy().astype(np.float64),
+            theta_cv_NK.cpu().numpy().astype(np.float64),
+            0.0,
+        )
+
+    @torch.inference_mode()
+    def run_all_joint_conditional_stats(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        theta_fixed: np.ndarray,
+        fixed_mask: np.ndarray,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Embedding E-step returning ``Z_gt`` ``(G, K)`` directly on device.
+
+        Avoids allocating or transferring ``(N, G, K)`` over PCIe each EM cycle.
+        """
+        control = SimpleNamespace(**self.normalize_options(options))
+        allocation_sampler = control.allocation_sampler
+        self._seed(control)
+        X_t = self._to_cached(X, "X")
+        phi_t = self._to(phi)
+        theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
+        fixed_mask_t = torch.as_tensor(fixed_mask, dtype=torch.bool, device=self.device)
+        if self._use_triton and allocation_sampler != "poisson":
+            Z_gt, theta_NK, theta_cv_NK = _gibbs_joint_conditional_stats_batch_triton(
+                X_t,
+                phi_t,
+                theta_fixed_t,
+                fixed_mask_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+            )
+        else:
+            Z_NGK, theta_NK, theta_cv_NK = _gibbs_joint_conditional_batch(
+                X_t,
+                phi_t,
+                theta_fixed_t,
+                fixed_mask_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+                allocation_sampler == "poisson",
+                use_triton=False,
+            )
+            Z_gt = Z_NGK.sum(dim=0, dtype=torch.float64)
+        return (
+            Z_gt.cpu().numpy().astype(np.float64),
+            theta_NK.cpu().numpy().astype(np.float64),
+            theta_cv_NK.cpu().numpy().astype(np.float64),
+            0.0,
+        )
+
+
+
+
+class TorchInstaPrismBackend:
+    """PyTorch InstaPrism-style fixed-point backend.
+
+    This backend batches samples in Torch tensors and supports CPU, CUDA
+    (including ROCm), or Apple GPUs via MPS. It mirrors
+    :class:`InstaPrismBackend` semantics: final theta is a deterministic
+    point estimate, returned ``Z`` is the expected allocation, and
+    ``theta_cv`` is NaN-filled by convention.
+
+    Parameters
+    ----------
+    device:
+        PyTorch device string. Defaults to ``"cuda"`` when available, then
+        ``"mps"`` on Apple GPUs, otherwise ``"cpu"``.
+    dtype:
+        Tensor dtype. Defaults to ``torch.float32`` on CUDA or MPS and
+        ``torch.float64`` on CPU.
+    compile:
+        Wrap core functions with ``torch.compile`` for op fusion (default False).
+    use_triton:
+        Use hand-tuned Triton batched matvec kernels for large per-sample
+        tumor-mode batches on Volta+ CUDA GPUs (default True).
+    tol:
+        Convergence tolerance on max absolute change in theta per iteration.
+        ``0.0`` (default, matching R InstaPrism's fixed iteration count) runs
+        all ``max_iter`` iterations and never syncs the device.
+    check_every:
+        Read the convergence flag back to the host only every
+        ``check_every`` iterations. The result does not depend on it -- see
+        ``_StopRule``. ``None`` picks ``_default_check_every(device)``.
+    """
+
+    def __init__(
+        self,
+        device: str | None = None,
+        dtype: "torch.dtype | None" = None,
+        compile: bool = False,
+        use_triton: bool = True,
+        tol: float = 0.0,
+        check_every: int | None = None,
+    ) -> None:
+        require_torch("TorchInstaPrismBackend")
+        self.device = torch.device(
+            device or ("cuda" if cuda_is_available() else "mps" if mps_is_available() else "cpu")
+        )
+        _validate_cuda_device(self.device)
+        if dtype is None:
+            self.dtype = torch.float32 if self.device.type in ("cuda", "mps") else torch.float64
+        else:
+            self.dtype = dtype
+        self.tol = tol
+
+        _compile = compile and hasattr(torch, "compile")
+        self._use_triton = use_triton and not _compile and triton_kernels_supported(self.device)
+        self.check_every = (
+            _default_check_every(self.device) if check_every is None else int(check_every)
+        )
+        if self.check_every < 1:
+            raise ValueError("check_every must be >= 1")
+        step_fn, z_fn, tumor_step_fn = _compiled_inner_fns(_compile)
+        self._theta_fn = functools.partial(
+            _instaprism_theta_torch,
+            use_triton=self._use_triton,
+            check_every=self.check_every,
+            step_fn=step_fn,
+            z_fn=z_fn,
+        )
+        self._theta_tumor_fn = functools.partial(
+            _instaprism_theta_tumor_torch,
+            check_every=self.check_every,
+            step_fn=tumor_step_fn,
+        )
+        self._joint_fn = functools.partial(
+            _instaprism_joint_torch,
+            use_triton=self._use_triton,
+            check_every=self.check_every,
+            step_fn=step_fn,
+            z_fn=z_fn,
+        )
+        self._conditional_fn = functools.partial(
+            _instaprism_joint_conditional_torch, check_every=self.check_every
+        )
+        self._conditional_cache: dict[str, "tuple[np.ndarray, torch.Tensor]"] = {}
+        self._pinned_cache: OrderedDict[
+            "tuple[tuple[int, ...], torch.dtype]", "tuple[torch.Tensor, torch.cuda.Event]"
+        ] = OrderedDict()
+
+    @property
+    def uses_triton(self) -> bool:
+        """Whether this backend dispatches to its Triton kernels."""
+        return self._use_triton
+
+    def _to(self, arr: np.ndarray) -> "torch.Tensor":
+        return _stage_to_device(self._pinned_cache, arr, self.device, self.dtype)
+
+    def _to_cached(self, arr: np.ndarray, key: str) -> "torch.Tensor":
+        """Reuse a device tensor when the exact same array object recurs."""
+        cached = self._conditional_cache.get(key)
+        if cached is not None and cached[0] is arr:
+            return cached[1]
+        tensor = self._to(arr)
+        self._conditional_cache[key] = (arr, tensor)
+        return tensor
+
+    def normalize_options(self, options: InferenceOptions | None) -> NormalizedInferenceOptions:
+        normalized = normalize_deterministic_options(
+            options,
+            backend_name=type(self).__name__,
+            default_tol=self.tol,
+            default_max_iter=100,
+            extra_defaults={"chunk_size": None},
+        )
+        normalized["chunk_size"] = _validate_chunk_size(normalized["chunk_size"])
+        return normalized
+
+    @torch.inference_mode()
+    def sample_joint(
+        self,
+        X_n: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+    ) -> SamplerResult:
+        control = SimpleNamespace(**self.normalize_options(options))
+        X = self._to(X_n).unsqueeze(0)
+        Z_NGK, theta_NK, theta_cv_NK, elbo = self._joint_fn(
+            X, self._to(phi), control.max_iter, control.tol, control.alpha
+        )
+        return SamplerResult(
+            Z=Z_NGK.squeeze(0).cpu().numpy().astype(np.float64),
+            theta=theta_NK.squeeze(0).cpu().numpy().astype(np.float64),
+            theta_cv=theta_cv_NK.squeeze(0).cpu().numpy().astype(np.float64),
+            elbo_constant=elbo,
+        )
+
+    @torch.inference_mode()
+    def sample_theta_only(
+        self,
+        X_n: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+    ) -> SamplerResult:
+        control = SimpleNamespace(**self.normalize_options(options))
+        X = self._to(X_n).unsqueeze(0)
+        G, K = phi.shape[1], phi.shape[0]
+        theta_NK, theta_cv_NK = self._theta_fn(
+            X, self._to(phi), control.max_iter, control.tol, control.alpha
+        )
+        return SamplerResult(
+            Z=np.zeros((G, K), dtype=np.float64),
+            theta=theta_NK.squeeze(0).cpu().numpy().astype(np.float64),
+            theta_cv=theta_cv_NK.squeeze(0).cpu().numpy().astype(np.float64),
+            elbo_constant=0.0,
+        )
+
+    def sample_joint_conditional(
+        self,
+        X_n: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        theta_fixed: np.ndarray,
+        fixed_mask: np.ndarray,
+    ) -> SamplerResult:
+        Z, theta, theta_cv, elbo = self.run_all_joint_conditional(
+            np.asarray(X_n, dtype=np.float64)[None, :],
+            phi,
+            options,
+            np.asarray(theta_fixed, dtype=np.float64)[None, :],
+            fixed_mask,
+            n_jobs=1,
+        )
+        return SamplerResult(
+            Z=Z[0],
+            theta=theta[0],
+            theta_cv=theta_cv[0],
+            elbo_constant=elbo,
+        )
+
+    @torch.inference_mode()
+    def run_all_joint(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        control = SimpleNamespace(**self.normalize_options(options))
+        N = X.shape[0]
+        K, G = phi.shape
+        phi_t = self._to(phi)
+        itemsize = torch.finfo(self.dtype).bits // 8
+        bytes_per_sample = 5.0 * (G + K) * itemsize
+        chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
+
+        def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+            X_t = self._to(dense_rows(X, start, end))
+            Z_NGK, theta_NK, theta_cv_NK, elbo = self._joint_fn(
+                X_t, phi_t, control.max_iter, control.tol, control.alpha
+            )
+            return (
+                Z_NGK.cpu().numpy().astype(np.float64),
+                theta_NK.cpu().numpy().astype(np.float64),
+                theta_cv_NK.cpu().numpy().astype(np.float64),
+                elbo,
+            )
+
+        pieces = [_run_chunk(start, end) for start, end in _chunk_bounds(N, chunk_size)]
+        return cast(
+            "tuple[np.ndarray, np.ndarray, np.ndarray, float]",
+            _combine_chunk_outputs(pieces, ("concat", "concat", "concat", "sum")),
+        )
+
+    @torch.inference_mode()
+    def run_all_theta_only(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        control = SimpleNamespace(**self.normalize_options(options))
+        N = X.shape[0]
+        K, G = phi.shape
+        phi_t = self._to(phi)
+        itemsize = torch.finfo(self.dtype).bits // 8
+        bytes_per_sample = 5.0 * (G + K) * itemsize
+        chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
+
+        def _stage(start: int, end: int) -> "torch.Tensor":
+            return self._to(dense_rows(X, start, end))
+
+        def _compute(X_t: "torch.Tensor") -> "tuple[torch.Tensor, torch.Tensor]":
+            return self._theta_fn(X_t, phi_t, control.max_iter, control.tol, control.alpha)
+
+        def _fetch(out: "tuple[torch.Tensor, torch.Tensor]") -> tuple[np.ndarray, np.ndarray]:
+            theta_NK, theta_cv_NK = out
+            return (theta_NK.cpu().numpy(), theta_cv_NK.cpu().numpy())
+
+        pieces = _run_pipelined(_stage, _compute, _fetch, list(_chunk_bounds(N, chunk_size)))
+        return cast(
+            "tuple[np.ndarray, np.ndarray]",
+            _combine_chunk_outputs(pieces, ("concat", "concat")),
+        )
+
+    @torch.inference_mode()
+    def run_all_theta_only_tumor(
+        self,
+        mixture: np.ndarray,
+        psi_mal: np.ndarray,
+        psi_env: np.ndarray,
+        options: InferenceOptions,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Batched tumor-mode final theta pass, chunked over N."""
+        control = SimpleNamespace(**self.normalize_options(options))
+        N, G = mixture.shape
+        K = psi_env.shape[0] + 1
+        psi_env_t = self._to(psi_env)
+        env_has_mass = psi_env_t.amax(dim=0) > 0
+
+        triton_possible = (
+            self._use_triton and self.dtype == torch.float32 and triton_shape_supported(K)
+        )
+        itemsize = torch.finfo(self.dtype).bits // 8
+        bytes_per_sample = (
+            2.0 * K * G * itemsize if triton_possible else 6.0 * G * itemsize
+        )
+        chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
+
+        def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+            n = end - start
+            X_t = self._to(dense_rows(mixture, start, end))
+            psi_mal_t = self._to(psi_mal[start:end])
+            nonzero = (psi_mal_t > 0) | env_has_mass
+            X_t = torch.where(nonzero, X_t, torch.zeros_like(X_t))
+            if triton_possible and triton_batch_size_supported(n):
+                phi_t = torch.cat(
+                    [psi_mal_t.unsqueeze(1), psi_env_t.unsqueeze(0).expand(n, -1, -1)],
+                    dim=1,
+                )
+                theta_NK, theta_cv_NK = self._theta_fn(
+                    X_t, phi_t, control.max_iter, control.tol, control.alpha
+                )
+            else:
+                theta_NK, theta_cv_NK = self._theta_tumor_fn(
+                    X_t, psi_mal_t, psi_env_t, control.max_iter, control.tol, control.alpha
+                )
+            return (
+                theta_NK.cpu().numpy().astype(np.float64),
+                theta_cv_NK.cpu().numpy().astype(np.float64),
+            )
+
+        pieces = [_run_chunk(start, end) for start, end in _chunk_bounds(N, chunk_size)]
+        return cast(
+            "tuple[np.ndarray, np.ndarray]",
+            _combine_chunk_outputs(pieces, ("concat", "concat")),
+        )
+
+    @torch.inference_mode()
+    def run_all_joint_conditional(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        theta_fixed: np.ndarray,
+        fixed_mask: np.ndarray,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        control = SimpleNamespace(**self.normalize_options(options))
+        X_t = self._to_cached(X, "X")
+        phi_t = self._to(phi)
+        theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
+        fixed_mask_t = torch.as_tensor(fixed_mask, dtype=torch.bool, device=self.device)
+        Z_NGK, theta_NK, theta_cv_NK, elbo = self._conditional_fn(
+            X_t,
+            phi_t,
+            theta_fixed_t,
+            fixed_mask_t,
+            control.max_iter,
+            control.tol,
+            control.alpha,
+        )
+        return (
+            Z_NGK.cpu().numpy().astype(np.float64),
+            theta_NK.cpu().numpy().astype(np.float64),
+            theta_cv_NK.cpu().numpy().astype(np.float64),
+            elbo,
+        )
+
+    @torch.inference_mode()
+    def run_all_joint_conditional_stats(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        theta_fixed: np.ndarray,
+        fixed_mask: np.ndarray,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Conditional E-step returning ``Z_gt`` ``(G, K)`` on device without ``(N, G, K)``."""
+        control = SimpleNamespace(**self.normalize_options(options))
+        X_t = self._to_cached(X, "X")
+        phi_t = self._to(phi)
+        theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
+        fixed_mask_t = torch.as_tensor(fixed_mask, dtype=torch.bool, device=self.device)
+        Z_gt, theta_NK, theta_cv_NK, elbo = self._conditional_fn(
+            X_t,
+            phi_t,
+            theta_fixed_t,
+            fixed_mask_t,
+            control.max_iter,
+            control.tol,
+            control.alpha,
+            z_gt_only=True,
+        )
+        return (
+            Z_gt.cpu().numpy().astype(np.float64),
+            theta_NK.cpu().numpy().astype(np.float64),
+            theta_cv_NK.cpu().numpy().astype(np.float64),
+            elbo,
+        )
