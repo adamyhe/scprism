@@ -68,7 +68,7 @@ if _TORCH_AVAILABLE:
         probs /= probs.sum(dim=2, keepdim=True).clamp(min=1e-40)
 
         # Exact multinomial via sequential conditional binomials over K
-        Z_n.zero_()
+        # (all K slices of Z_n are overwritten below, so no zero_() needed).
         remaining.copy_(X)  # (N, G)
         p_rem.fill_(1.0)
         for k in range(K - 1):
@@ -140,14 +140,32 @@ if _TORCH_AVAILABLE:
             theta[:, fixed_mask] = theta_fixed[:, fixed_mask].to(torch.float32)
             theta[:, free_idx] = tau32 / K_free
         Z_nk = torch.zeros(N, K, device=device, dtype=sum_dtype)
+        Z_sum_raw: torch.Tensor | None = None
         if not accumulate_z:
             Z_sum = None
         elif z_gt_only:
             Z_sum = torch.zeros(K, G, device=device, dtype=sum_dtype)
         elif s2t_i32 is not None:
-            Z_sum = torch.zeros(N, G, n_types, device=device, dtype=sum_dtype)
+            # Store (N, T, G) so retained writes along G are unit-stride coalesced.
+            Z_sum_raw = torch.zeros(N, n_types, G, device=device, dtype=sum_dtype)
+            Z_sum = Z_sum_raw.permute(0, 2, 1)
         else:
-            Z_sum = torch.zeros(N, G, K, device=device, dtype=sum_dtype)
+            Z_sum_raw = torch.zeros(N, K, G, device=device, dtype=sum_dtype)
+            Z_sum = Z_sum_raw.permute(0, 2, 1)
+        # Precompute denominator ``total = theta @ phi`` via exact FP32 cuBLAS
+        # GEMM so the Triton kernel skips its first pass over ``phi``. Disabled
+        # if TF32 is globally enabled so precision matches the in-kernel sum.
+        use_gemm_total = (
+            phi32.ndim == 2
+            and K > 1
+            and not bool(torch.backends.cuda.matmul.allow_tf32)
+        )
+        total_buf = (
+            torch.empty((N, G), device=device, dtype=torch.float32) if use_gemm_total else None
+        )
+        # Draw high-mass categories first when K is large so remaining counts
+        # exhaust early across the K loop (exact same multinomial distribution).
+        use_sorted_k = K > 8 and psi_mal32 is None and phi32.ndim == 2
         theta_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
         theta2_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
         n_retained = 0
@@ -156,6 +174,17 @@ if _TORCH_AVAILABLE:
         for i in range(chain_length):
             retain = i >= burn_in and (i - burn_in) % thinning == 0
             Z_nk.zero_()
+            if total_buf is not None:
+                if psi_mal32 is not None:
+                    torch.matmul(theta[:, 1:], phi32, out=total_buf)
+                    total_buf.addcmul_(psi_mal32, theta[:, 0:1])
+                else:
+                    torch.matmul(theta, phi32, out=total_buf)
+            order = (
+                torch.argsort(theta, dim=1, descending=True, stable=True).to(torch.int32)
+                if use_sorted_k
+                else None
+            )
             triton_gibbs_z(
                 phi32,
                 theta,
@@ -166,6 +195,8 @@ if _TORCH_AVAILABLE:
                 state_to_type=s2t_i32,
                 z_gt_mode=z_gt_only,
                 psi_mal=psi_mal32,
+                total=total_buf,
+                order=order,
             )
             if conditional is None:
                 gammas = torch._standard_gamma(Z_nk.to(torch.float32) + alpha)
@@ -199,12 +230,17 @@ if _TORCH_AVAILABLE:
             theta_cv[:, conditional[1]] = 0.0
         Z_mean = None
         if Z_sum is not None:
-            Z_sum.div_(n_retained)
             if z_gt_only:
+                Z_sum.div_(n_retained)
                 Z_mean = Z_sum.T.contiguous()  # (G, K) fp64
+                del Z_sum
             else:
-                Z_mean = Z_sum.to(dtype)
-            del Z_sum
+                assert Z_sum_raw is not None
+                Z_sum_raw.div_(n_retained)
+                Z_cast = Z_sum_raw.to(dtype)
+                del Z_sum_raw, Z_sum
+                Z_mean = Z_cast.permute(0, 2, 1).contiguous()
+                del Z_cast
         return Z_mean, theta_mean.to(dtype), theta_cv.to(dtype)
 
     def _gibbs_joint_merged_batch_triton(
@@ -564,7 +600,6 @@ if _TORCH_AVAILABLE:
                 del probs
             else:
                 assert Z_n is not None and remaining is not None and p_rem is not None
-                Z_n.zero_()
                 remaining.copy_(X)
                 p_rem.fill_(1.0)
                 for k in range(K - 1):

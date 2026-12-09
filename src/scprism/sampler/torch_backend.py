@@ -137,36 +137,55 @@ if _TORCH_AVAILABLE:
     _MAX_PINNED_CACHE_ENTRIES = 8
 
     _PinnedCache = (
-        "OrderedDict[tuple[tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.cuda.Event]]"
+        "OrderedDict[tuple[tuple[int, ...], torch.dtype], "
+        "list[tuple[torch.Tensor, torch.cuda.Event]]]"
     )
 
     def _stage_to_device(
-        pinned_cache: "OrderedDict[tuple[tuple[int, ...], Any], tuple[Any, Any]]",
+        pinned_cache: "OrderedDict[tuple[tuple[int, ...], Any], list[tuple[Any, Any]]]",
         arr: np.ndarray,
         device: "torch.device",
         dtype: "torch.dtype",
     ) -> "torch.Tensor":
-        """Upload ``arr`` to ``device`` via a bounded LRU cache of pinned buffers on CUDA."""
-        cpu = torch.as_tensor(arr, dtype=dtype)
+        """Upload ``arr`` to ``device`` via a bounded LRU cache of double-buffered pinned memory."""
         if device.type != "cuda":
-            return cpu.to(device)
-        key = (tuple(cpu.shape), cpu.dtype)
-        cached = pinned_cache.get(key)
-        if cached is None:
+            return torch.as_tensor(arr, dtype=dtype).to(device)
+        np_arr = np.ascontiguousarray(arr)
+        if not np_arr.flags.writeable:
+            np_arr = np_arr.copy()
+        src = torch.from_numpy(np_arr)
+        key = (tuple(src.shape), dtype)
+        slots = pinned_cache.get(key)
+        if slots is None:
             while len(pinned_cache) >= _MAX_PINNED_CACHE_ENTRIES:
-                _, (_, old_event) = pinned_cache.popitem(last=False)
-                old_event.synchronize()
-            pinned = torch.empty_like(cpu, pin_memory=True)
+                _, old_slots = pinned_cache.popitem(last=False)
+                for _, old_event in old_slots:
+                    old_event.synchronize()
+            pinned = torch.empty(src.shape, dtype=dtype, pin_memory=True)
             event = torch.cuda.Event()
+            slots = [(pinned, event)]
+            pinned_cache[key] = slots
         else:
-            pinned, event = cached
             pinned_cache.move_to_end(key)
-            # Don't overwrite the buffer until the previous H2D copy has read it.
-            event.synchronize()
-        pinned.copy_(cpu)
+            chosen = None
+            for idx, (_, ev) in enumerate(slots):
+                if ev.query():
+                    chosen = idx
+                    break
+            if chosen is not None:
+                pinned, event = slots[chosen]
+            elif len(slots) < 2:
+                pinned = torch.empty(src.shape, dtype=dtype, pin_memory=True)
+                event = torch.cuda.Event()
+                slots.append((pinned, event))
+            else:
+                pinned, event = slots.pop(0)
+                event.synchronize()
+                slots.append((pinned, event))
+        # Cast directly into pinned memory (avoids an intermediate pageable fp32 copy).
+        pinned.copy_(src)
         device_tensor = pinned.to(device, non_blocking=True)
         event.record()
-        pinned_cache[key] = (pinned, event)
         return device_tensor
 
     def _is_rocm() -> bool:
@@ -267,7 +286,7 @@ class TorchGibbsBackend:
             self._theta_fn = _gibbs_theta_batch
         self._conditional_cache: dict[str, "tuple[np.ndarray, torch.Tensor]"] = {}
         self._pinned_cache: OrderedDict[
-            "tuple[tuple[int, ...], torch.dtype]", "tuple[torch.Tensor, torch.cuda.Event]"
+            "tuple[tuple[int, ...], torch.dtype]", "list[tuple[torch.Tensor, torch.cuda.Event]]"
         ] = OrderedDict()
 
     @property
@@ -414,9 +433,12 @@ class TorchGibbsBackend:
             bytes_per_sample = 8.0 * K * G + K * G * itemsize
         chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
 
-        def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        Z_out = np.empty((N, G, K), dtype=np.float64)
+        theta_out = np.empty((N, K), dtype=np.float64)
+        cv_out = np.empty((N, K), dtype=np.float64)
+        for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
-            Z_NGK, theta_NK, theta_cv_NK = self._joint_fn(
+            Z_c, theta_c, cv_c = self._joint_fn(
                 X_t,
                 phi_t,
                 control.chain_length,
@@ -425,17 +447,10 @@ class TorchGibbsBackend:
                 control.alpha,
                 allocation_sampler == "poisson",
             )
-            return (
-                Z_NGK.cpu().numpy().astype(np.float64),
-                theta_NK.cpu().numpy().astype(np.float64),
-                theta_cv_NK.cpu().numpy().astype(np.float64),
-            )
-
-        pieces = [_run_chunk(start, end) for start, end in _chunk_bounds(N, chunk_size)]
-        Z_NGK, theta_NK, theta_cv_NK = _combine_chunk_outputs(
-            pieces, ("concat", "concat", "concat")
-        )
-        return Z_NGK, theta_NK, theta_cv_NK, 0.0
+            Z_out[start:end] = Z_c.cpu().numpy()
+            theta_out[start:end] = theta_c.cpu().numpy()
+            cv_out[start:end] = cv_c.cpu().numpy()
+        return Z_out, theta_out, cv_out, 0.0
 
     @torch.inference_mode()
     def run_all_joint_merged(
@@ -805,7 +820,7 @@ class TorchInstaPrismBackend:
         )
         self._conditional_cache: dict[str, "tuple[np.ndarray, torch.Tensor]"] = {}
         self._pinned_cache: OrderedDict[
-            "tuple[tuple[int, ...], torch.dtype]", "tuple[torch.Tensor, torch.cuda.Event]"
+            "tuple[tuple[int, ...], torch.dtype]", "list[tuple[torch.Tensor, torch.cuda.Event]]"
         ] = OrderedDict()
 
     @property
@@ -912,26 +927,23 @@ class TorchInstaPrismBackend:
         K, G = phi.shape
         phi_t = self._to(phi)
         itemsize = torch.finfo(self.dtype).bits // 8
-        bytes_per_sample = 5.0 * (G + K) * itemsize
+        bytes_per_sample = (K * G + 5.0 * (G + K)) * itemsize
         chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
 
-        def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        Z_out = np.empty((N, G, K), dtype=np.float64)
+        theta_out = np.empty((N, K), dtype=np.float64)
+        cv_out = np.empty((N, K), dtype=np.float64)
+        elbo_total = 0.0
+        for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
-            Z_NGK, theta_NK, theta_cv_NK, elbo = self._joint_fn(
+            Z_c, theta_c, cv_c, elbo_c = self._joint_fn(
                 X_t, phi_t, control.max_iter, control.tol, control.alpha
             )
-            return (
-                Z_NGK.cpu().numpy().astype(np.float64),
-                theta_NK.cpu().numpy().astype(np.float64),
-                theta_cv_NK.cpu().numpy().astype(np.float64),
-                elbo,
-            )
-
-        pieces = [_run_chunk(start, end) for start, end in _chunk_bounds(N, chunk_size)]
-        return cast(
-            "tuple[np.ndarray, np.ndarray, np.ndarray, float]",
-            _combine_chunk_outputs(pieces, ("concat", "concat", "concat", "sum")),
-        )
+            Z_out[start:end] = Z_c.cpu().numpy()
+            theta_out[start:end] = theta_c.cpu().numpy()
+            cv_out[start:end] = cv_c.cpu().numpy()
+            elbo_total += elbo_c
+        return Z_out, theta_out, cv_out, elbo_total
 
     @torch.inference_mode()
     def run_all_theta_only(
@@ -984,13 +996,29 @@ class TorchInstaPrismBackend:
         env_has_mass = psi_env_t.amax(dim=0) > 0
 
         triton_possible = (
-            self._use_triton and self.dtype == torch.float32 and triton_shape_supported(K)
+            self._use_triton
+            and self.dtype == torch.float32
+            and triton_shape_supported(K)
+            and triton_batch_size_supported(N)
         )
         itemsize = torch.finfo(self.dtype).bits // 8
-        bytes_per_sample = (
-            2.0 * K * G * itemsize if triton_possible else 6.0 * G * itemsize
-        )
-        chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
+        if triton_possible:
+            triton_chunk = _static_chunk_size(
+                control.chunk_size, self.device, N, 2.0 * K * G * itemsize
+            )
+            if triton_batch_size_supported(triton_chunk):
+                chunk_size = triton_chunk
+            else:
+                # Auto-budgeted chunk would fall below the Triton batch-size
+                # floor anyway, so size chunks for the factored tumor kernel.
+                triton_possible = False
+                chunk_size = _static_chunk_size(
+                    control.chunk_size, self.device, N, 6.0 * G * itemsize
+                )
+        else:
+            chunk_size = _static_chunk_size(
+                control.chunk_size, self.device, N, 6.0 * G * itemsize
+            )
 
         def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
             n = end - start

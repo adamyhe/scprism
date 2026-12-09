@@ -19,7 +19,7 @@ def norm_to_one(ref: np.ndarray, pseudo_min: float) -> np.ndarray:
 
     all_positive = ref.min(axis=1) > 0
     if all_positive.any():
-        phi[all_positive] = ref[all_positive] / ref[all_positive].sum(axis=1, keepdims=True)
+        phi[all_positive] = ref[all_positive] / row_sums[all_positive]
 
     return phi
 
@@ -97,14 +97,15 @@ def validate_input(
         vmax = float(values.max()) if values.size else 0.0
     else:
         dense = np.asarray(arr)
-        vmin = float(dense.min())
-        vmax = float(dense.max())
-        values = dense
+        vmin = float(dense.min()) if dense.size else 0.0
+        vmax = float(dense.max()) if dense.size else 0.0
 
+    # min/max propagate NaN and +-inf in NumPy, so checking their finiteness
+    # avoids allocating a full boolean array for a third pass over all entries.
+    if not (np.isfinite(vmin) and np.isfinite(vmax)):
+        raise ValueError(f"{name} contains NaN or infinite values.")
     if vmin < 0:
         raise ValueError(f"{name} contains negative values; expected raw counts.")
-    if not np.isfinite(values).all():
-        raise ValueError(f"{name} contains NaN or infinite values.")
 
     if vmax <= 1.0:
         warnings.warn(
@@ -136,8 +137,9 @@ def filter_bulk_outlier(
         is_outlier: np.ndarray = over / mixture.shape[0] > outlier_fraction
     else:
         row_sums = mixture.sum(axis=1, keepdims=True)
-        norm = mixture / row_sums
-        is_outlier = (norm > outlier_cut).sum(axis=0) / norm.shape[0] > outlier_fraction
+        # Compare without dividing the full (N, G) matrix into a float64 copy.
+        over = ((mixture > row_sums * outlier_cut) & (row_sums > 0)).sum(axis=0)
+        is_outlier = over / mixture.shape[0] > outlier_fraction
     n_outliers = int(is_outlier.sum())
     print(f"Number of outlier genes filtered from mixture = {n_outliers}")
     keep = ~is_outlier

@@ -17,9 +17,7 @@ from .types import RefPhi, RefTumor
 
 def get_mle_psi_mal(Z_ng_mal: np.ndarray, pseudo_min: float) -> np.ndarray:
     """Per-sample MLE for malignant cell reference (N, G) → normalized (N, G)."""
-    row_sums = Z_ng_mal.sum(axis=1, keepdims=True)
-    mle = Z_ng_mal / row_sums
-    return norm_to_one(mle, pseudo_min)
+    return norm_to_one(Z_ng_mal, pseudo_min)
 
 
 def update_reference(

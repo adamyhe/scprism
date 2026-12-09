@@ -83,19 +83,21 @@ def expected_z_gt_blas(
     Computes ``(Y.T @ w) * phi.T`` in blocks bounded by ``_BLOCK_BYTES`` so
     ``(N, G, K)`` never has to exist (used by ``learn_embedding``).
     """
-    X = np.ascontiguousarray(X, dtype=np.float64)
     phi_kg = np.ascontiguousarray(phi_kg, dtype=np.float64)
     weights_NK = np.ascontiguousarray(weights_NK, dtype=np.float64)
     N, G = X.shape
     K = phi_kg.shape[0]
     rows = max(1, _BLOCK_BYTES // (8 * max(G, 1)))
     W_gk = np.zeros((G, K), dtype=np.float64)
+    D_buf = np.empty((min(N, rows), G), dtype=np.float64)
     with threadpool_limits(limits=max(1, int(n_threads)), user_api="blas"):
         for lo in range(0, N, rows):
             hi = min(N, lo + rows)
+            X_blk = np.ascontiguousarray(X[lo:hi], dtype=np.float64)
             w_blk = weights_NK[lo:hi]
-            D = np.matmul(w_blk, phi_kg)
-            _ratio_all_nb(X[lo:hi], D)
+            D = D_buf[: hi - lo]
+            np.matmul(w_blk, phi_kg, out=D)
+            _ratio_all_nb(X_blk, D)
             W_gk += np.matmul(D.T, w_blk)
     return W_gk * phi_kg.T
 
@@ -213,7 +215,6 @@ def batched_fixed_point(
     The stopping rule is ``tol > 0 and max_delta < tol`` per sample, which is
     every backend's rule: ``max_delta < tol`` is never true for ``tol <= 0``.
     """
-    X = np.ascontiguousarray(X, dtype=np.float64)
     phi_kg = np.ascontiguousarray(phi_kg, dtype=np.float64)
     N, G = X.shape
     K = phi_kg.shape[0]
@@ -254,7 +255,7 @@ def batched_fixed_point(
         for lo in range(0, N, rows):
             hi = min(N, lo + rows)
             _run_block(
-                X[lo:hi],
+                np.ascontiguousarray(X[lo:hi], dtype=np.float64),
                 phi_kg,
                 phi_gk_free,
                 theta[lo:hi],

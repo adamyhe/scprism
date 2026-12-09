@@ -53,15 +53,16 @@ from .triton_kernels import _TRITON_AVAILABLE
 
 # Philox key layout: iteration i, sample n, category k get key
 # ``seed_i + (n * K + k) * _KEY_STRIDE + round``. A binomial draw consumes
-# one key per rejection/inversion round; _KEY_STRIDE bounds the rounds per
+# one key per 4-uniform Philox block; _KEY_STRIDE bounds the blocks per
 # draw before keys could collide with the next (n, k). BTRS accepts ~80% per
-# round and inversion runs ~n*p + 1 < 12 rounds on average, so 2**20 is
+# attempt and inversion runs ~n*p + 1 < 12 steps on average, so 2**20 is
 # unreachable in practice. The per-lane counter is the gene index g.
 _KEY_STRIDE = 1 << 20
-# One measured setting on an RTX 3080 (GBM shape; 32: 188 ms, 64: 113 ms,
-# 128: 66 ms, 256: 77 ms per iteration). It changes speed only, never the
-# answer's distribution.
-_BLOCK_G = 128
+# One warp (32 lanes) per CTA eliminates cross-warp bar.sync on every
+# rejection/inversion check and cuts 4x the worst-case tail latency across
+# lanes in the same block (measured ~1.5x faster than 128/4 on RTX 5080).
+_BLOCK_G = 32
+_NUM_WARPS = 1
 
 _INT64_MOD = 1 << 64
 
@@ -107,58 +108,115 @@ if _TRITON_AVAILABLE:
         flip = p > 0.5
         pp = tl.where(flip, 1.0 - p, p)
         trivial = (n <= 0.0) | (p <= 0.0) | (p >= 1.0)
-        use_btrs = (n * pp >= 10.0) & (~trivial)
-        use_inv = (n * pp < 10.0) & (~trivial)
+        np_prod = n * pp
+        use_btrs = (np_prod >= 10.0) & (~trivial)
+        use_inv = (np_prod < 10.0) & (~trivial)
         pp = tl.where(trivial, 0.25, pp)  # keep masked lanes' math finite
 
         # Inversion: count geometric waiting times until they exceed n.
-        logq = libdevice.log1p(-pp)
-        geom_sum = tl.zeros_like(n)
+        # Consume all 4 uniforms from each Philox-4x32 call before refilling.
         num = tl.zeros_like(n)
-        active = use_inv
-        rnd = 0
-        while tl.max(active.to(tl.int32), axis=0) > 0:
-            u = 1.0 - tl.rand(key + rnd, offs)  # (0, 1]
-            wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(u), logq)), 1.0)
-            geom_sum = tl.where(active, geom_sum + wait, geom_sum)
-            done = active & (geom_sum > n)
-            num = tl.where(active & ~done, num + 1.0, num)
-            active = active & ~done
-            rnd += 1
+        if tl.max(use_inv.to(tl.int32), axis=0) > 0:
+            logq = libdevice.log1p(-pp)
+            geom_sum = tl.zeros_like(n)
+            active = use_inv
+            rnd = 0
+            while tl.max(active.to(tl.int32), axis=0) > 0:
+                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs)
+                rnd += 1
+                wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u0), logq)), 1.0)
+                geom_sum = tl.where(active, geom_sum + wait, geom_sum)
+                done = active & (geom_sum > n)
+                num = tl.where(active & ~done, num + 1.0, num)
+                active = active & ~done
+                if tl.max(active.to(tl.int32), axis=0) > 0:
+                    wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u1), logq)), 1.0)
+                    geom_sum = tl.where(active, geom_sum + wait, geom_sum)
+                    done = active & (geom_sum > n)
+                    num = tl.where(active & ~done, num + 1.0, num)
+                    active = active & ~done
+                    if tl.max(active.to(tl.int32), axis=0) > 0:
+                        wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u2), logq)), 1.0)
+                        geom_sum = tl.where(active, geom_sum + wait, geom_sum)
+                        done = active & (geom_sum > n)
+                        num = tl.where(active & ~done, num + 1.0, num)
+                        active = active & ~done
+                        if tl.max(active.to(tl.int32), axis=0) > 0:
+                            wait = tl.maximum(
+                                tl.ceil(tl.div_rn(libdevice.log(1.0 - u3), logq)), 1.0
+                            )
+                            geom_sum = tl.where(active, geom_sum + wait, geom_sum)
+                            done = active & (geom_sum > n)
+                            num = tl.where(active & ~done, num + 1.0, num)
+                            active = active & ~done
 
-        # BTRS (Hormann 1993), exactly as ATen writes it.
-        spq = tl.sqrt_rn(n * pp * (1.0 - pp))
-        b = 1.15 + 2.53 * spq
-        a = -0.0873 + 0.0248 * b + 0.01 * pp
-        c = n * pp + 0.5
-        v_r = 0.92 - tl.div_rn(4.2, b)
-        r = tl.div_rn(pp, 1.0 - pp)
-        alpha = (2.83 + tl.div_rn(5.1, b)) * spq
-        m = tl.floor((n + 1.0) * pp)
+        # BTRS (Hormann 1993), exactly as ATen writes it, with loop-invariant
+        # constants hoisted and the slow log/Stirling path skipped when all
+        # active lanes pass the quick squeeze test.
         res = tl.zeros_like(n)
-        active = use_btrs
-        while tl.max(active.to(tl.int32), axis=0) > 0:
-            U = tl.rand(key + rnd, offs) - 0.5
-            V = tl.rand(key + rnd + 1, offs)
-            rnd += 2
-            us = 0.5 - tl.abs(U)
-            k = tl.floor((tl.div_rn(2.0 * a, us) + b) * U + c)
-            valid = (k >= 0.0) & (k <= n)
-            quick = valid & (us >= 0.07) & (V <= v_r)
-            ks = tl.where(valid, k, 0.0)
-            lv = libdevice.log(tl.div_rn(V * alpha, tl.div_rn(a, us * us) + b))
-            ub = (
-                (m + 0.5) * libdevice.log(tl.div_rn(m + 1.0, r * (n - m + 1.0)))
-                + (n + 1.0) * libdevice.log(tl.div_rn(n - m + 1.0, n - ks + 1.0))
-                + (ks + 0.5) * libdevice.log(tl.div_rn(r * (n - ks + 1.0), ks + 1.0))
+        if tl.max(use_btrs.to(tl.int32), axis=0) > 0:
+            spq = tl.sqrt_rn(n * pp * (1.0 - pp))
+            b = 1.15 + 2.53 * spq
+            a = -0.0873 + 0.0248 * b + 0.01 * pp
+            c = np_prod + 0.5
+            v_r = 0.92 - tl.div_rn(4.2, b)
+            r = tl.div_rn(pp, 1.0 - pp)
+            alpha = (2.83 + tl.div_rn(5.1, b)) * spq
+            m = tl.floor((n + 1.0) * pp)
+            n_m_1 = n - m + 1.0
+            btrs_const = (
+                (m + 0.5) * libdevice.log(tl.div_rn(m + 1.0, r * n_m_1))
                 + _stirling_tail(m)
                 + _stirling_tail(n - m)
-                - _stirling_tail(ks)
-                - _stirling_tail(n - ks)
             )
-            acc = active & (quick | (valid & (lv <= ub)))
-            res = tl.where(acc, k, res)
-            active = active & ~acc
+            active = use_btrs
+            rnd = 0
+            while tl.max(active.to(tl.int32), axis=0) > 0:
+                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs)
+                rnd += 1
+                U = u0 - 0.5
+                V = u1
+                us = 0.5 - tl.abs(U)
+                k = tl.floor((tl.div_rn(2.0 * a, us) + b) * U + c)
+                valid = (k >= 0.0) & (k <= n)
+                quick = valid & (us >= 0.07) & (V <= v_r)
+                acc = active & quick
+                need_slow = active & valid & (~quick)
+                if tl.max(need_slow.to(tl.int32), axis=0) > 0:
+                    ks = tl.where(valid, k, 0.0)
+                    lv = libdevice.log(tl.div_rn(V * alpha, tl.div_rn(a, us * us) + b))
+                    ub = (
+                        btrs_const
+                        + (n + 1.0) * libdevice.log(tl.div_rn(n_m_1, n - ks + 1.0))
+                        + (ks + 0.5) * libdevice.log(tl.div_rn(r * (n - ks + 1.0), ks + 1.0))
+                        - _stirling_tail(ks)
+                        - _stirling_tail(n - ks)
+                    )
+                    acc = acc | (need_slow & (lv <= ub))
+                res = tl.where(acc, k, res)
+                active = active & ~acc
+                if tl.max(active.to(tl.int32), axis=0) > 0:
+                    U = u2 - 0.5
+                    V = u3
+                    us = 0.5 - tl.abs(U)
+                    k = tl.floor((tl.div_rn(2.0 * a, us) + b) * U + c)
+                    valid = (k >= 0.0) & (k <= n)
+                    quick = valid & (us >= 0.07) & (V <= v_r)
+                    acc = active & quick
+                    need_slow = active & valid & (~quick)
+                    if tl.max(need_slow.to(tl.int32), axis=0) > 0:
+                        ks = tl.where(valid, k, 0.0)
+                        lv = libdevice.log(tl.div_rn(V * alpha, tl.div_rn(a, us * us) + b))
+                        ub = (
+                            btrs_const
+                            + (n + 1.0) * libdevice.log(tl.div_rn(n_m_1, n - ks + 1.0))
+                            + (ks + 0.5) * libdevice.log(tl.div_rn(r * (n - ks + 1.0), ks + 1.0))
+                            - _stirling_tail(ks)
+                            - _stirling_tail(n - ks)
+                        )
+                        acc = acc | (need_slow & (lv <= ub))
+                    res = tl.where(acc, k, res)
+                    active = active & ~acc
 
         out = tl.where(use_inv, num, res)
         out = tl.where(flip & ~trivial, n - out, out)
@@ -170,48 +228,64 @@ if _TRITON_AVAILABLE:
         phi_ptr,  # (K, G) shared, (N, K, G) per-sample, or (K-1, G) env if SEPARATE_MAL
         psi_mal_ptr,  # (N, G) malignant row when SEPARATE_MAL else unused
         theta_ptr,  # (N, K) contiguous
+        order_ptr,  # (N, K) int32 permutation of k when SORTED else unused
         x_ptr,  # (N, G) contiguous
+        total_ptr,  # (N, G) precomputed sum_k phi[k, g] * theta[n, k] when HAS_TOTAL
         znk_ptr,  # (N, K) fp64, zeroed by the caller
-        zsum_ptr,  # (N, G, T_OUT) fp64 if RETAIN_MODE==1; (K, G) fp64 if RETAIN_MODE==2
+        zsum_ptr,  # (N, G, T_OUT) strided fp64 if RETAIN_MODE==1; (K, G) fp64 if RETAIN_MODE==2
         state_to_type_ptr,  # (K,) int32 when MAP_TYPES else unused
         G,
         K,
         T_OUT,
         phi_stride_n,  # 0 for a shared phi, K * G for per-sample
+        zsum_stride_n,
+        zsum_stride_g,
+        zsum_stride_k,
         seed,
         RETAIN_MODE: tl.constexpr,  # 0=none, 1=(N,G,T_OUT), 2=(K,G) atomic sum over N
         MAP_TYPES: tl.constexpr,
         SEPARATE_MAL: tl.constexpr,
+        HAS_TOTAL: tl.constexpr,
+        SORTED: tl.constexpr,
         BLOCK_G: tl.constexpr,
     ):
         n = tl.program_id(1).to(tl.int64)
         g = tl.program_id(0) * BLOCK_G + tl.arange(0, BLOCK_G)
         gm = g < G
         row = n * G + g
-        phi_row = phi_ptr + n * phi_stride_n + g
         rem = tl.load(x_ptr + row, mask=gm, other=0.0).to(tl.float32)
-        total = tl.zeros((BLOCK_G,), tl.float32)
-        if tl.max(rem, axis=0) > 0.0:
+        if tl.max(rem, axis=0) <= 0.0:
+            return
+        phi_row = phi_ptr + n * phi_stride_n + g
+        if HAS_TOTAL:
+            total = tl.load(total_ptr + row, mask=gm, other=0.0).to(tl.float32)
+        else:
+            total = tl.zeros((BLOCK_G,), tl.float32)
             for k in range(0, K):
                 th = tl.load(theta_ptr + n * K + k).to(tl.float32)
-                if SEPARATE_MAL:
-                    phi_k = tl.load(
-                        psi_mal_ptr + row if k == 0 else phi_ptr + (k - 1) * G + g,
-                        mask=gm,
-                        other=0.0,
-                    ).to(tl.float32)
-                else:
-                    phi_k = tl.load(phi_row + k * G, mask=gm, other=0.0).to(tl.float32)
-                total += phi_k * th
+                if th > 0.0:
+                    if SEPARATE_MAL:
+                        phi_k = tl.load(
+                            psi_mal_ptr + row if k == 0 else phi_ptr + (k - 1) * G + g,
+                            mask=gm,
+                            other=0.0,
+                        ).to(tl.float32)
+                    else:
+                        phi_k = tl.load(phi_row + k * G, mask=gm, other=0.0).to(tl.float32)
+                    total += phi_k * th
         # Zero-mass genes carry no likelihood and contribute zero counts
         # (matches NumpyGibbsBackend instead of dumping counts into K - 1).
         rem = tl.where(total > 0.0, rem, 0.0)
+        if tl.max(rem, axis=0) <= 0.0:
+            return
         p_rem = total
-        zrow = zsum_ptr + row * T_OUT
+        zbase = zsum_ptr + n * zsum_stride_n + g * zsum_stride_g
         key_n = seed + n * K * _KEY_STRIDE_C
-        for k in range(0, K - 1):
-            if tl.max(rem, axis=0) > 0.0:  # whole block exhausted -> nothing left to draw
-                th = tl.load(theta_ptr + n * K + k).to(tl.float32)
+        idx = 0
+        while (idx < K - 1) & (tl.max(rem, axis=0) > 0.0):
+            k = tl.load(order_ptr + n * K + idx).to(tl.int32) if SORTED else idx
+            th = tl.load(theta_ptr + n * K + k).to(tl.float32)
+            if th > 0.0:
                 if SEPARATE_MAL:
                     phi_k = tl.load(
                         psi_mal_ptr + row if k == 0 else phi_ptr + (k - 1) * G + g,
@@ -223,26 +297,34 @@ if _TRITON_AVAILABLE:
                 w = phi_k * th
                 pk = tl.minimum(tl.maximum(tl.div_rn(w, tl.maximum(p_rem, 1e-30)), 0.0), 1.0)
                 d = _binomial(rem, pk, key_n + k * _KEY_STRIDE_C, g)
-                tl.atomic_add(znk_ptr + n * K + k, tl.sum(d, axis=0).to(tl.float64))
-                if RETAIN_MODE == 1:
-                    hit = gm & (d > 0.0)
-                    dst_col = tl.load(state_to_type_ptr + k) if MAP_TYPES else k
-                    old = tl.load(zrow + dst_col, mask=hit, other=0.0)
-                    tl.store(zrow + dst_col, old + d.to(tl.float64), mask=hit)
-                elif RETAIN_MODE == 2:
-                    hit = gm & (d > 0.0)
-                    tl.atomic_add(zsum_ptr + k * G + g, d.to(tl.float64), mask=hit)
-                rem -= d
+                d_sum = tl.sum(d, axis=0)
+                if d_sum > 0.0:
+                    tl.atomic_add(znk_ptr + n * K + k, d_sum.to(tl.float64))
+                    if RETAIN_MODE == 1:
+                        hit = gm & (d > 0.0)
+                        dst_col = tl.load(state_to_type_ptr + k) if MAP_TYPES else k
+                        zptr = zbase + dst_col * zsum_stride_k
+                        old = tl.load(zptr, mask=hit, other=0.0)
+                        tl.store(zptr, old + d.to(tl.float64), mask=hit)
+                    elif RETAIN_MODE == 2:
+                        hit = gm & (d > 0.0)
+                        tl.atomic_add(zsum_ptr + k * G + g, d.to(tl.float64), mask=hit)
+                    rem -= d
                 p_rem -= w
-        tl.atomic_add(znk_ptr + n * K + K - 1, tl.sum(rem, axis=0).to(tl.float64))
-        if RETAIN_MODE == 1:
-            hit = gm & (rem > 0.0)
-            dst_col = tl.load(state_to_type_ptr + K - 1) if MAP_TYPES else (K - 1)
-            old = tl.load(zrow + dst_col, mask=hit, other=0.0)
-            tl.store(zrow + dst_col, old + rem.to(tl.float64), mask=hit)
-        elif RETAIN_MODE == 2:
-            hit = gm & (rem > 0.0)
-            tl.atomic_add(zsum_ptr + (K - 1) * G + g, rem.to(tl.float64), mask=hit)
+            idx += 1
+        rem_sum = tl.sum(rem, axis=0)
+        if rem_sum > 0.0:
+            last_k = tl.load(order_ptr + n * K + K - 1).to(tl.int32) if SORTED else (K - 1)
+            tl.atomic_add(znk_ptr + n * K + last_k, rem_sum.to(tl.float64))
+            if RETAIN_MODE == 1:
+                hit = gm & (rem > 0.0)
+                dst_col = tl.load(state_to_type_ptr + last_k) if MAP_TYPES else last_k
+                zptr = zbase + dst_col * zsum_stride_k
+                old = tl.load(zptr, mask=hit, other=0.0)
+                tl.store(zptr, old + rem.to(tl.float64), mask=hit)
+            elif RETAIN_MODE == 2:
+                hit = gm & (rem > 0.0)
+                tl.atomic_add(zsum_ptr + last_k * G + g, rem.to(tl.float64), mask=hit)
 
 
 def triton_gibbs_z(
@@ -256,6 +338,8 @@ def triton_gibbs_z(
     state_to_type: "torch.Tensor | None" = None,
     z_gt_mode: bool = False,
     psi_mal: "torch.Tensor | None" = None,
+    total: "torch.Tensor | None" = None,
+    order: "torch.Tensor | None" = None,
 ) -> None:
     """One fused exact-multinomial Z draw for every (n, g).
 
@@ -263,7 +347,8 @@ def triton_gibbs_z(
     is given:
 
     - default (``state_to_type=None, z_gt_mode=False``): adds ``Z_ngk`` into
-      ``Z_sum`` of shape ``(N, G, K)`` fp64.
+      ``Z_sum`` of shape ``(N, G, K)`` fp64 (supports arbitrary strides, e.g.
+      a coalesced ``(N, K, G).permute(0, 2, 1)`` view).
     - ``state_to_type`` provided (``(K,)`` int32): accumulates directly into
       merged cell-type ``Z_sum`` of shape ``(N, G, T)`` fp64.
     - ``z_gt_mode=True``: atomically adds ``sum_n Z_ngk`` into ``Z_sum`` of
@@ -272,29 +357,43 @@ def triton_gibbs_z(
     When ``psi_mal`` (``(N, G)``) is given, ``phi`` is the shared ``(K-1, G)``
     environment reference and row 0 is read directly from ``psi_mal`` without
     materializing a dense ``(N, K, G)`` tensor.
+
+    Optional ``total`` (``(N, G)`` fp32) supplies a precomputed ``theta @ phi``
+    denominator so the kernel skips its first pass over ``phi``. Optional
+    ``order`` (``(N, K)`` int32) supplies a per-sample category permutation
+    (e.g. descending ``theta``) so high-mass categories exhaust ``rem`` early.
     """
     N, G = X.shape
     separate_mal = psi_mal is not None
     K = (phi.shape[0] + 1) if separate_mal else phi.shape[-2]
     phi_stride_n = 0 if (separate_mal or phi.ndim == 2) else K * G
+    has_total = total is not None
+    sorted_k = order is not None
     if Z_sum is None:
         retain_mode = 0
         t_out = K
         map_types = False
+        zsum_stride_n = zsum_stride_g = zsum_stride_k = 0
     elif z_gt_mode:
         retain_mode = 2
         t_out = K
         map_types = False
+        zsum_stride_n = zsum_stride_g = zsum_stride_k = 0
     else:
         retain_mode = 1
         map_types = state_to_type is not None
         t_out = int(Z_sum.shape[2]) if map_types else K
+        zsum_stride_n = int(Z_sum.stride(0))
+        zsum_stride_g = int(Z_sum.stride(1))
+        zsum_stride_k = int(Z_sum.stride(2))
     grid = (triton.cdiv(G, _BLOCK_G), N)
     _gibbs_z_kernel[grid](
         phi,
         psi_mal if separate_mal else phi,
         theta,
+        order if sorted_k else Z_nk,
         X,
+        total if has_total else X,
         Z_nk,
         Z_sum if retain_mode > 0 else Z_nk,  # never dereferenced when RETAIN_MODE == 0
         state_to_type if map_types else Z_nk,
@@ -302,12 +401,17 @@ def triton_gibbs_z(
         K,
         t_out,
         phi_stride_n,
+        zsum_stride_n,
+        zsum_stride_g,
+        zsum_stride_k,
         _wrap_int64(seed),
         RETAIN_MODE=retain_mode,
         MAP_TYPES=map_types,
         SEPARATE_MAL=separate_mal,
+        HAS_TOTAL=has_total,
+        SORTED=sorted_k,
         BLOCK_G=_BLOCK_G,
-        num_warps=4,
+        num_warps=_NUM_WARPS,
     )
 
 
