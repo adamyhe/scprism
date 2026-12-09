@@ -1,6 +1,5 @@
 references/
 tests/generated/
-benchmark_commit_comparison/
 **/.vscode
 **/.DS_Store
 
