@@ -26,17 +26,40 @@ uv sync --group dev --extra torch
 A plain `uv sync` (or one without `--extra torch`) uninstalls torch again,
 because extras are opt-in.
 
-If your NVIDIA driver is older than the locked Torch build expects, repair the
-local environment with uv's PyTorch backend selector:
+### Torch install issues
+
+The `torch` extra keeps the broad `torch>=2.1` version range and follows the
+project lock/index configuration rather than pinning a CUDA wheel family. If the
+locked Torch build does not match your driver or GPU, repair the local
+environment with uv's PyTorch backend selector:
 
 ```bash
 uv pip install --reinstall torch --torch-backend auto
 ```
 
-For Pascal-era cards (GTX 10-series, TITAN Xp, Tesla P100), use `cu126`:
+Use an explicit backend such as `--torch-backend cu126`, `--torch-backend cu128`,
+or `--torch-backend cpu` when needed. A plain `uv sync` restores the locked
+Torch build, so use `uv run --no-sync ...` to keep a local override intact.
+
+**Pascal-era cards (GTX 10-series, TITAN Xp, Tesla P100).** Current CUDA 12.8+
+PyTorch wheels drop `sm_60`/`sm_61` kernels. `scprism` detects this up front:
+`cuda_is_available()` returns `False` and an explicit `device="cuda"` raises an
+error naming your card's compute capability rather than crashing mid-run with
+`no kernel image is available for execution on the device`. Reinstall with
+`cu126` (the most recent wheel family that still ships Pascal kernels) and
+confirm your card's `sm_XY` appears:
 
 ```bash
 uv pip install --reinstall torch --torch-backend cu126
+uv run --no-sync python -c "import torch; print(torch.cuda.get_arch_list())"
+```
+
+**Read-only home directories / HPC clusters (Triton cache).** On systems where
+`~/.triton` is read-only or on a slow network filesystem, redirect Triton's JIT
+cache to fast local scratch:
+
+```bash
+export TRITON_CACHE_DIR=/tmp/triton_cache
 ```
 
 ### GPU vendor coverage

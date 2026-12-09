@@ -86,3 +86,14 @@ Prefer the public `method` and `backend` API:
 - `method="instaprism"`, `backend="torch"` / `"torch_cpu"` / `"torch_cuda"` /
   `"torch_mps"` — batched PyTorch InstaPrism fixed point (supports CUDA/ROCm
   and Apple Silicon MPS).
+
+## Development Notes
+
+- When a local R reference checkout exists under `references/`, use it as an
+  algorithmic reference only. Never make the package, tests, or docs depend on
+  `references/` being present.
+- The most numerically sensitive code is the MAP/MLE reference optimization
+  (`src/scprism/optimization/`) and the Gibbs sampler (`numpy_backend.py`,
+  `_torch_gibbs_kernels.py`, `triton_gibbs.py`).
+- Keep core code independent of optional dependencies: AnnData and PyTorch
+  logic stay inside wrapper/backend modules.

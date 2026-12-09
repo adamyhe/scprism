@@ -6,10 +6,12 @@ type: software
 title: scprism
 version: 0.1.0
 abstract: >-
-  scprism is a Python port of BayesPrism, a Bayesian cell type deconvolution
-  method for bulk RNA-seq that combines bulk mixtures with single-cell
-  RNA-seq references. It also integrates fast deterministic approximations
-  inspired by InstaPrism and adds optional GPU acceleration through PyTorch.
+  scprism is a Python port of BayesPrism for Bayesian cell-type deconvolution
+  and tumor-program embedding from bulk RNA-seq and single-cell RNA-seq
+  references. It implements both BayesPrism Gibbs sampling (with exact
+  multinomial and optional Poisson allocation modes, including fused Triton
+  CUDA kernels) and the InstaPrism deterministic fixed-point algorithm, with
+  Numba-accelerated CPU paths and optional PyTorch GPU acceleration.
 license: MIT
 repository-code: https://github.com/adamyhe/scprism
 url: https://github.com/adamyhe/scprism
@@ -19,6 +21,9 @@ keywords:
   - single-cell RNA-seq
   - Bayesian inference
   - BayesPrism
+  - InstaPrism
+  - PyTorch
+  - Triton
 authors:
   - family-names: He
     given-names: Adam Youlin

@@ -4,14 +4,14 @@ The documentation is organized into three maintained references:
 
 | Page | Contents |
 | --- | --- |
-| [Public API and result objects](api_reference.md) | Inputs, controls, result extraction, tumor embedding, and AnnData interoperability |
-| [Inference methods](inference_methods.md) | BayesPrism Gibbs, InstaPrism, and backend configuration |
-| [Testing and benchmarking](testing_and_benchmarking.md) | Test suites, R equivalence fixtures, backend benchmarks, and CI |
+| [Public API and result objects](api_reference.md) | Inputs, option dicts, result extraction, `Z` retention, tumor embedding, and AnnData interoperability |
+| [Inference methods](inference_methods.md) | BayesPrism Gibbs, Poisson Gibbs, InstaPrism, GPU/Triton support, and reproducibility |
+| [Testing and benchmarking](testing_and_benchmarking.md) | Development setup, Torch install issues, test suites, R equivalence fixtures, benchmarks, and CI |
 
-Start with the project [README](../README.md) for installation and a complete
-minimal example.
+## Tutorials
 
-## Documentation scope
+- [GBM deconvolution tutorial](../notebooks/gbm_deconvolution_colab.ipynb)
+- [GBM malignant-program embedding tutorial](../notebooks/gbm_embedding_colab.ipynb)
 
-Files in `docs/` describe current user-facing behavior and maintained
-development workflows.
+Start with the project [README](../README.md) for installation and a minimal
+quickstart example.

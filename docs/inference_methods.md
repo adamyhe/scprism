@@ -135,8 +135,9 @@ Z_ngk ~ Poisson(X_ng * pi_ngk)
 
 This relaxes the exact per-gene constraint (`sum_k Z_ngk = X_ng` holds in
 expectation rather than per draw) while still running a full Gibbs chain. It is
-useful as a faster approximate Gibbs mode on CPU or older GPUs without Triton;
-on Volta+ NVIDIA GPUs the fused Triton exact kernel is both exact and faster.
+a faster approximate Gibbs mode on both CPU and GPU; on Volta+ NVIDIA GPUs the
+fused Triton exact kernel closes most of the gap while remaining exact
+multinomial (and avoiding `(N, G, K)` intermediates).
 
 ## InstaPrism
 

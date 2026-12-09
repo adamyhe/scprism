@@ -3,9 +3,10 @@
 [Documentation index](README.md) | [Inference methods](inference_methods.md) |
 [Testing and benchmarking](testing_and_benchmarking.md)
 
-This page is a practical reference for the supported public API. The functions
-below are exported directly from `scprism`; control classes live in their
-respective sampler and optimization modules.
+This page is a practical reference for the supported public API. All functions
+below are exported directly from `scprism`; inference and optimization settings
+are configured via plain `inference_options` and `optimization_options`
+dictionaries.
 
 ```python
 from scprism import (
@@ -17,6 +18,7 @@ from scprism import (
     learn_embedding_nmf,
     new_prism,
     new_prism_from_adata,
+    rebuild_cell_type_z,
     run_prism,
     scprism_to_adata,
     select_gene_type,
@@ -122,9 +124,20 @@ Named backends that cannot be imported or constructed warn and fall back to
 the NumPy Gibbs backend. Errors raised after backend construction are not
 silenced.
 
-`n_jobs` controls sample-level inference parallelism and reference
-optimization. Backend-specific native thread pools, such as Torch CPU threads,
-are configured separately.
+`n_jobs` controls CPU parallelism:
+
+- **Reference update (`update_reference`)** on every backend—including Torch
+  CUDA—uses Numba threads over cell types. Raising `n_jobs` speeds up the
+  reference update on GPU runs as well as CPU runs.
+- **NumPy Gibbs** uses `joblib` (`loky`) worker processes over samples.
+- **CPU InstaPrism** caps BLAS threads to `n_jobs` via `threadpoolctl` during
+  the batched dense fixed point and uses Numba threads over samples for sparse
+  CSR input, tumor final theta, and expected-`Z` reconstruction.
+- **Torch inference** ignores `n_jobs` (GPU kernels or PyTorch intra-op CPU
+  threads handle inference parallelism).
+
+`n_jobs` passed to `run_prism()` overrides any `"n_jobs"` key inside
+`optimization_options`.
 
 ### `update_theta()`
 
@@ -181,7 +194,7 @@ matching R InstaPrism's fixed iteration count.
 
 Backend-specific validation rejects unknown or ignored fields.
 
-### Choosing between the NumPy/Numba and CUDA backends
+### Precision and backend selection
 
 There is no `backend="auto"`. Pick one explicitly — selecting a backend also
 selects a precision (`float64` on CPU, `float32` on CUDA/MPS), so keeping the
@@ -212,7 +225,9 @@ inference_options = dict(max_iter=100, tol=0.0, alpha=1e-8, chunk_size=2000)
 ```
 
 Pin `chunk_size` to an integer if you need bitwise-reproducible reruns across
-different free-memory states.
+different free-memory states. Note that for `TorchGibbsBackend`, a single
+`torch.manual_seed` governs each chunk, so changing `chunk_size` also changes
+the per-sample RNG stream (the posterior distribution is unchanged).
 
 Reference updates accept these `optimization_options`:
 
@@ -230,6 +245,13 @@ optimization_options = dict(
 
 Use `optimizer="MAP"` for the regularized reference update or
 `optimizer="MLE"` for the unregularized variant.
+
+> **Note on `max_iter` vs. R BayesPrism:** `optimization_options["max_iter"]`
+> defaults to `500` (matching the R equivalence fixtures) rather than R
+> BayesPrism's `opt.control$maxit = 100000`. At `500` the conjugate-gradient
+> optimizer often stops before full convergence, which is 4–8× faster and shifts
+> final `theta` by at most ~`1.7e-4` on the 169-sample GBM benchmark. Pass
+> `optimization_options={"max_iter": 100000}` to match R's default cap exactly.
 
 ## Result objects
 
