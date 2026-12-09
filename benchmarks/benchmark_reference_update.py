@@ -93,6 +93,8 @@ def _time_reference_update(
         start = time.perf_counter()
         update_reference(
             Z=jp_ct.Z,
+            Z_gt=jp_ct.Z_gt,
+            Z_ng_mal=jp_ct.Z_ng_mal,
             phi_prime=prism.phi_cell_type,
             map=prism.map,
             key=prism.key,
@@ -138,6 +140,8 @@ def _rcgminu_iteration_stats(
         with contextlib.redirect_stdout(io.StringIO()):
             update_reference(
                 Z=jp_ct.Z,
+                Z_gt=jp_ct.Z_gt,
+                Z_ng_mal=jp_ct.Z_ng_mal,
                 phi_prime=prism.phi_cell_type,
                 map=prism.map,
                 key=prism.key,
