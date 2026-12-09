@@ -1,10 +1,10 @@
-"""Fused exact-multinomial Gibbs Z step in Triton.
+"""Fused Gibbs Z steps (exact-multinomial and Poisson) in Triton.
 
 ``_gibbs_joint_batch``/``_gibbs_theta_batch``'s torch path builds a
-``(N, G, K)`` ``probs`` tensor every iteration and then makes ``K - 1``
-*sequential* ``torch.binomial`` launches over ``(N, G)``. At the GBM
-cell-state shape (N=169, G=16,145, K=73) that is ~290 ms per iteration on an
-RTX 3080, and the ``(N, G, K)`` buffers dominate VRAM.
+``(N, G, K)`` ``probs`` (or Poisson rate) tensor every iteration and launches
+``K - 1`` sequential ``torch.binomial`` kernels (or a full ``(N, G, K)``
+``torch.poisson``). At the GBM cell-state shape (N=169, G=16,145, K=73),
+materializing ``(N, G, K)`` dominates both memory bandwidth and VRAM.
 
 This kernel computes the same draw with one launch per iteration. Each lane is
 one ``(n, g)`` pair: it forms ``w_k = phi[k, g] * theta[n, k]`` on the fly,
@@ -80,6 +80,9 @@ if _TRITON_AVAILABLE:
 
     # Globals read inside @triton.jit must be constexpr.
     _KEY_STRIDE_C = tl.constexpr(_KEY_STRIDE)
+    # Philox-4x32-7 passes all of TestU01 BigCrush (Salmon et al. SC'11; standard
+    # in cuRAND/JAX) and runs ~1.4-1.5x faster than 10 rounds on 1-warp CTAs.
+    _PHILOX_ROUNDS = tl.constexpr(7)
 
     @triton.jit
     def _stirling_tail(k):
@@ -122,7 +125,7 @@ if _TRITON_AVAILABLE:
             active = use_inv
             rnd = 0
             while tl.max(active.to(tl.int32), axis=0) > 0:
-                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs)
+                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs, n_rounds=_PHILOX_ROUNDS)
                 rnd += 1
                 wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u0), logq)), 1.0)
                 geom_sum = tl.where(active, geom_sum + wait, geom_sum)
@@ -172,7 +175,7 @@ if _TRITON_AVAILABLE:
             active = use_btrs
             rnd = 0
             while tl.max(active.to(tl.int32), axis=0) > 0:
-                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs)
+                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs, n_rounds=_PHILOX_ROUNDS)
                 rnd += 1
                 U = u0 - 0.5
                 V = u1
@@ -222,6 +225,221 @@ if _TRITON_AVAILABLE:
         out = tl.where(flip & ~trivial, n - out, out)
         out = tl.where(trivial, tl.where((p >= 1.0) & (n > 0.0), n, 0.0), out)
         return out
+
+    @triton.jit
+    def _poisson(lam, key, offs):
+        """Per-lane Poisson(lam): Knuth for ``lam < 10``, PTRS (Hormann 1993) for ``lam >= 10``.
+
+        Mirrors ATen's ``sample_poisson`` in pure float32 (no fp64 ``lgamma``,
+        which stalls consumer GPUs). The PTRS slow-path log-PMF
+        ``-lam + k*log(lam) - lgamma(k + 1)`` is rewritten via Stirling's
+        series as ``[d - (k + 1)*log((k + 1)/lam)] + 0.5*log((k + 1)/lam) -
+        0.5*log(2*pi*lam) - _stirling_tail(k)`` where ``d = k + 1 - lam``,
+        using the cancellation-free Taylor series in ``t = d / lam`` for
+        ``|t| < 0.15`` so accuracy stays < 1e-4 up to ``lam = 1e7``.
+        """
+        lam = lam.to(tl.float32)
+        use_knuth = (lam > 0.0) & (lam < 10.0)
+        use_ptrs = lam >= 10.0
+        lam_safe = tl.where(lam > 0.0, lam, 1.0)
+
+        k_small = tl.zeros_like(lam)
+        if tl.max(use_knuth.to(tl.int32), axis=0) > 0:
+            L = libdevice.exp(-lam_safe)
+            prod = tl.full(lam.shape, 1.0, tl.float32)
+            active = use_knuth
+            rnd = 0
+            while tl.max(active.to(tl.int32), axis=0) > 0:
+                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs, n_rounds=_PHILOX_ROUNDS)
+                rnd += 1
+                prod = tl.where(active, prod * (1.0 - u0), prod)
+                still = active & (prod > L)
+                k_small = tl.where(still, k_small + 1.0, k_small)
+                active = still
+                if tl.max(active.to(tl.int32), axis=0) > 0:
+                    prod = tl.where(active, prod * (1.0 - u1), prod)
+                    still = active & (prod > L)
+                    k_small = tl.where(still, k_small + 1.0, k_small)
+                    active = still
+                    if tl.max(active.to(tl.int32), axis=0) > 0:
+                        prod = tl.where(active, prod * (1.0 - u2), prod)
+                        still = active & (prod > L)
+                        k_small = tl.where(still, k_small + 1.0, k_small)
+                        active = still
+                        if tl.max(active.to(tl.int32), axis=0) > 0:
+                            prod = tl.where(active, prod * (1.0 - u3), prod)
+                            still = active & (prod > L)
+                            k_small = tl.where(still, k_small + 1.0, k_small)
+                            active = still
+
+        k_large = tl.zeros_like(lam)
+        if tl.max(use_ptrs.to(tl.int32), axis=0) > 0:
+            slam = tl.sqrt_rn(lam_safe)
+            b = 0.931 + 2.53 * slam
+            a = -0.059 + 0.02483 * b
+            invalpha = 1.1239 + tl.div_rn(1.1328, b - 3.4)
+            v_r = 0.9277 - tl.div_rn(3.6224, b - 2.0)
+            half_log_2pi_lam = 0.5 * (1.8378770664093453 + libdevice.log(lam_safe))
+            active = use_ptrs
+            rnd = 0
+            while tl.max(active.to(tl.int32), axis=0) > 0:
+                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs, n_rounds=_PHILOX_ROUNDS)
+                rnd += 1
+                U = u0 - 0.5
+                V = u1
+                us = 0.5 - tl.abs(U)
+                k = tl.floor((tl.div_rn(2.0 * a, us) + b) * U + lam_safe + 0.43)
+                valid = (k >= 0.0) & (us > 0.0) & ~((us < 0.013) & (V > us))
+                quick = valid & (us >= 0.07) & (V <= v_r)
+                acc = active & quick
+                need_slow = active & valid & (~quick)
+                if tl.max(need_slow.to(tl.int32), axis=0) > 0:
+                    ks = tl.where(valid, k, 0.0)
+                    us_s = tl.where(valid, us, 0.25)
+                    lhs = libdevice.log(tl.div_rn(V * invalpha, tl.div_rn(a, us_s * us_s) + b))
+                    kp1 = ks + 1.0
+                    d = kp1 - lam_safe
+                    t = tl.div_rn(d, lam_safe)
+                    small = tl.abs(t) < 0.15
+                    poly = -d * t * (
+                        0.5
+                        + t
+                        * (
+                            -1.0 / 6.0
+                            + t
+                            * (
+                                1.0 / 12.0
+                                + t * (-1.0 / 20.0 + t * (1.0 / 30.0 + t * (-1.0 / 42.0)))
+                            )
+                        )
+                    )
+                    log_ratio = tl.where(
+                        small, libdevice.log1p(t), libdevice.log(tl.div_rn(kp1, lam_safe))
+                    )
+                    main = tl.where(small, poly, d - kp1 * log_ratio)
+                    rhs = main + 0.5 * log_ratio - half_log_2pi_lam - _stirling_tail(ks)
+                    acc = acc | (need_slow & (lhs <= rhs))
+                k_large = tl.where(acc, k, k_large)
+                active = active & ~acc
+                if tl.max(active.to(tl.int32), axis=0) > 0:
+                    U = u2 - 0.5
+                    V = u3
+                    us = 0.5 - tl.abs(U)
+                    k = tl.floor((tl.div_rn(2.0 * a, us) + b) * U + lam_safe + 0.43)
+                    valid = (k >= 0.0) & (us > 0.0) & ~((us < 0.013) & (V > us))
+                    quick = valid & (us >= 0.07) & (V <= v_r)
+                    acc = active & quick
+                    need_slow = active & valid & (~quick)
+                    if tl.max(need_slow.to(tl.int32), axis=0) > 0:
+                        ks = tl.where(valid, k, 0.0)
+                        us_s = tl.where(valid, us, 0.25)
+                        lhs = libdevice.log(tl.div_rn(V * invalpha, tl.div_rn(a, us_s * us_s) + b))
+                        kp1 = ks + 1.0
+                        d = kp1 - lam_safe
+                        t = tl.div_rn(d, lam_safe)
+                        small = tl.abs(t) < 0.15
+                        poly = -d * t * (
+                            0.5
+                            + t
+                            * (
+                                -1.0 / 6.0
+                                + t
+                                * (
+                                    1.0 / 12.0
+                                    + t * (-1.0 / 20.0 + t * (1.0 / 30.0 + t * (-1.0 / 42.0)))
+                                )
+                            )
+                        )
+                        log_ratio = tl.where(
+                            small, libdevice.log1p(t), libdevice.log(tl.div_rn(kp1, lam_safe))
+                        )
+                        main = tl.where(small, poly, d - kp1 * log_ratio)
+                        rhs = main + 0.5 * log_ratio - half_log_2pi_lam - _stirling_tail(ks)
+                        acc = acc | (need_slow & (lhs <= rhs))
+                    k_large = tl.where(acc, k, k_large)
+                    active = active & ~acc
+
+        return tl.where(use_knuth, k_small, tl.where(use_ptrs, k_large, 0.0))
+
+    @triton.jit
+    def _gibbs_z_poisson_kernel(
+        phi_ptr,
+        psi_mal_ptr,
+        theta_ptr,
+        x_ptr,
+        total_ptr,
+        znk_ptr,
+        zsum_ptr,
+        state_to_type_ptr,
+        G,
+        K,
+        T_OUT,
+        phi_stride_n,
+        zsum_stride_n,
+        zsum_stride_g,
+        zsum_stride_k,
+        seed,
+        RETAIN_MODE: tl.constexpr,
+        MAP_TYPES: tl.constexpr,
+        SEPARATE_MAL: tl.constexpr,
+        HAS_TOTAL: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        n = tl.program_id(1).to(tl.int64)
+        g = tl.program_id(0) * BLOCK_G + tl.arange(0, BLOCK_G)
+        gm = g < G
+        row = n * G + g
+        x_val = tl.load(x_ptr + row, mask=gm, other=0.0).to(tl.float32)
+        if tl.max(x_val, axis=0) <= 0.0:
+            return
+        phi_row = phi_ptr + n * phi_stride_n + g
+        if HAS_TOTAL:
+            total = tl.load(total_ptr + row, mask=gm, other=0.0).to(tl.float32)
+        else:
+            total = tl.zeros((BLOCK_G,), tl.float32)
+            for k in range(0, K):
+                th = tl.load(theta_ptr + n * K + k).to(tl.float32)
+                if th > 0.0:
+                    if SEPARATE_MAL:
+                        phi_k = tl.load(
+                            psi_mal_ptr + row if k == 0 else phi_ptr + (k - 1) * G + g,
+                            mask=gm,
+                            other=0.0,
+                        ).to(tl.float32)
+                    else:
+                        phi_k = tl.load(phi_row + k * G, mask=gm, other=0.0).to(tl.float32)
+                    total += phi_k * th
+        x_over_tot = tl.where(total > 0.0, tl.div_rn(x_val, tl.maximum(total, 1e-30)), 0.0)
+        if tl.max(x_over_tot, axis=0) <= 0.0:
+            return
+        zbase = zsum_ptr + n * zsum_stride_n + g * zsum_stride_g
+        key_n = seed + n * K * _KEY_STRIDE_C
+        for k in range(0, K):
+            th = tl.load(theta_ptr + n * K + k).to(tl.float32)
+            if th > 0.0:
+                if SEPARATE_MAL:
+                    phi_k = tl.load(
+                        psi_mal_ptr + row if k == 0 else phi_ptr + (k - 1) * G + g,
+                        mask=gm,
+                        other=0.0,
+                    ).to(tl.float32)
+                else:
+                    phi_k = tl.load(phi_row + k * G, mask=gm, other=0.0).to(tl.float32)
+                lam = phi_k * (th * x_over_tot)
+                if tl.max(lam, axis=0) > 0.0:
+                    d = _poisson(lam, key_n + k * _KEY_STRIDE_C, g)
+                    d_sum = tl.sum(d.to(tl.int64), axis=0)
+                    if d_sum > 0:
+                        tl.atomic_add(znk_ptr + n * K + k, d_sum.to(tl.float64))
+                        if RETAIN_MODE == 1:
+                            hit = gm & (d > 0.0)
+                            dst_col = tl.load(state_to_type_ptr + k) if MAP_TYPES else k
+                            zptr = zbase + dst_col * zsum_stride_k
+                            old = tl.load(zptr, mask=hit, other=0.0)
+                            tl.store(zptr, old + d.to(tl.float64), mask=hit)
+                        elif RETAIN_MODE == 2:
+                            hit = gm & (d > 0.0)
+                            tl.atomic_add(zsum_ptr + k * G + g, d.to(tl.float64), mask=hit)
 
     @triton.jit
     def _gibbs_z_kernel(
@@ -340,8 +558,9 @@ def triton_gibbs_z(
     psi_mal: "torch.Tensor | None" = None,
     total: "torch.Tensor | None" = None,
     order: "torch.Tensor | None" = None,
+    poisson: bool = False,
 ) -> None:
-    """One fused exact-multinomial Z draw for every (n, g).
+    """One fused Z draw (exact multinomial or independent Poisson) for every (n, g).
 
     Adds ``sum_g Z_ngk`` into ``Z_nk`` (fp64, caller zeroes it). When ``Z_sum``
     is given:
@@ -361,14 +580,15 @@ def triton_gibbs_z(
     Optional ``total`` (``(N, G)`` fp32) supplies a precomputed ``theta @ phi``
     denominator so the kernel skips its first pass over ``phi``. Optional
     ``order`` (``(N, K)`` int32) supplies a per-sample category permutation
-    (e.g. descending ``theta``) so high-mass categories exhaust ``rem`` early.
+    (e.g. descending ``theta``) for exact multinomial draws. Set
+    ``poisson=True`` to draw independent ``Poisson(X_ng * pi_ngk)`` allocations.
     """
     N, G = X.shape
     separate_mal = psi_mal is not None
     K = (phi.shape[0] + 1) if separate_mal else phi.shape[-2]
     phi_stride_n = 0 if (separate_mal or phi.ndim == 2) else K * G
     has_total = total is not None
-    sorted_k = order is not None
+    sorted_k = (order is not None) and not poisson
     if Z_sum is None:
         retain_mode = 0
         t_out = K
@@ -387,32 +607,58 @@ def triton_gibbs_z(
         zsum_stride_g = int(Z_sum.stride(1))
         zsum_stride_k = int(Z_sum.stride(2))
     grid = (triton.cdiv(G, _BLOCK_G), N)
-    _gibbs_z_kernel[grid](
-        phi,
-        psi_mal if separate_mal else phi,
-        theta,
-        order if sorted_k else Z_nk,
-        X,
-        total if has_total else X,
-        Z_nk,
-        Z_sum if retain_mode > 0 else Z_nk,  # never dereferenced when RETAIN_MODE == 0
-        state_to_type if map_types else Z_nk,
-        G,
-        K,
-        t_out,
-        phi_stride_n,
-        zsum_stride_n,
-        zsum_stride_g,
-        zsum_stride_k,
-        _wrap_int64(seed),
-        RETAIN_MODE=retain_mode,
-        MAP_TYPES=map_types,
-        SEPARATE_MAL=separate_mal,
-        HAS_TOTAL=has_total,
-        SORTED=sorted_k,
-        BLOCK_G=_BLOCK_G,
-        num_warps=_NUM_WARPS,
-    )
+    if poisson:
+        _gibbs_z_poisson_kernel[grid](
+            phi,
+            psi_mal if separate_mal else phi,
+            theta,
+            X,
+            total if has_total else X,
+            Z_nk,
+            Z_sum if retain_mode > 0 else Z_nk,
+            state_to_type if map_types else Z_nk,
+            G,
+            K,
+            t_out,
+            phi_stride_n,
+            zsum_stride_n,
+            zsum_stride_g,
+            zsum_stride_k,
+            _wrap_int64(seed),
+            RETAIN_MODE=retain_mode,
+            MAP_TYPES=map_types,
+            SEPARATE_MAL=separate_mal,
+            HAS_TOTAL=has_total,
+            BLOCK_G=_BLOCK_G,
+            num_warps=_NUM_WARPS,
+        )
+    else:
+        _gibbs_z_kernel[grid](
+            phi,
+            psi_mal if separate_mal else phi,
+            theta,
+            order if sorted_k else Z_nk,
+            X,
+            total if has_total else X,
+            Z_nk,
+            Z_sum if retain_mode > 0 else Z_nk,  # never dereferenced when RETAIN_MODE == 0
+            state_to_type if map_types else Z_nk,
+            G,
+            K,
+            t_out,
+            phi_stride_n,
+            zsum_stride_n,
+            zsum_stride_g,
+            zsum_stride_k,
+            _wrap_int64(seed),
+            RETAIN_MODE=retain_mode,
+            MAP_TYPES=map_types,
+            SEPARATE_MAL=separate_mal,
+            HAS_TOTAL=has_total,
+            SORTED=sorted_k,
+            BLOCK_G=_BLOCK_G,
+            num_warps=_NUM_WARPS,
+        )
 
 
 def _iteration_seeds(N: int, K: int):

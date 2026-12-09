@@ -10,7 +10,12 @@ from typing import Literal
 import numpy as np
 import scipy.sparse
 
-from .preprocessing import collapse, filter_bulk_outlier, norm_to_one, validate_input
+from .preprocessing import (
+    _bulk_outlier_keep_mask,
+    collapse,
+    norm_to_one,
+    validate_input,
+)
 from .types import Prism, RefPhi
 
 _GENE_GROUPS = frozenset(["other_Rb", "chrM", "chrX", "chrY", "Rb", "Mrp", "act", "hb", "MALAT1"])
@@ -336,10 +341,14 @@ def new_prism(
     -------
     Prism object ready for run_prism.
     """
-    # Keep both sparse when supplied sparse: ``collapse`` aggregates sparse
-    # references directly without materializing a dense (M, G) cell matrix, and
-    # the mixture stays CSR for ST-scale slides.
-    reference = _float64_keep_sparse(reference)
+    # Keep sparse inputs sparse. Leave sparse reference in its native numeric
+    # dtype (e.g. float32/int32) so ``collapse`` accumulates directly into
+    # float64 (K, G) without duplicating a large scRNA-seq CSR data buffer.
+    if scipy.sparse.issparse(reference):
+        if not scipy.sparse.isspmatrix_csr(reference):
+            reference = scipy.sparse.csr_matrix(reference)
+    else:
+        reference = np.asarray(reference)
     mixture = _float64_keep_sparse(mixture)
 
     # default state labels
@@ -379,10 +388,11 @@ def new_prism(
     validate_input(reference, "reference")
     validate_input(mixture, "mixture")
 
-    # filter bulk outliers
-    mixture, mixture_gene_names_t = filter_bulk_outlier(
-        mixture, tuple(mixture_gene_names), outlier_cut, outlier_fraction
-    )
+    # Compute bulk outlier mask without copying mixture yet; combine with gene
+    # intersection below so mixture is column-sliced once.
+    mix_keep = _bulk_outlier_keep_mask(mixture, outlier_cut, outlier_fraction)
+    mix_keep_idx = np.flatnonzero(mix_keep)
+    mixture_gene_names_t = tuple(mixture_gene_names[i] for i in mix_keep_idx)
 
     # Collapse reference M -> K_states BEFORE gene slicing so large scRNA-seq
     # atlases never pay a full (M, G) column-slice copy. Exact because all
@@ -411,7 +421,7 @@ def new_prism(
     print(f"Aligning reference and mixture on {len(shared)} shared genes...")
 
     ref_gene_to_idx = {g: int(nonzero_ref_idx[i]) for i, g in enumerate(ref_gene_names_arr)}
-    mix_gene_to_idx = {g: i for i, g in enumerate(mixture_gene_names_t)}
+    mix_gene_to_idx = {g: int(mix_keep_idx[i]) for i, g in enumerate(mixture_gene_names_t)}
     ref_cols = [ref_gene_to_idx[g] for g in shared]
     mix_cols = [mix_gene_to_idx[g] for g in shared]
 

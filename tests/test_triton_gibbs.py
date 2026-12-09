@@ -420,3 +420,99 @@ class TestTritonChains:
         Z, th, _, _ = fused.run_all_joint(X, phi, _OPTS)
         np.testing.assert_array_equal(Z[:, 0, :], np.zeros((3, 4)))
         assert np.all(np.isfinite(th))
+
+    def test_poisson_triton_matches_torch_path(self):
+        rng = np.random.default_rng(32)
+        phi, X, theta_true = _make_batch(rng)
+        ref, fused = self._pair()
+        opts = dict(_OPTS, allocation_sampler="poisson")
+        Z_r, th_r, cv_r, _ = ref.run_all_joint(X, phi, opts)
+        Z_f, th_f, cv_f, _ = fused.run_all_joint(X, phi, opts)
+        assert Z_f.shape == Z_r.shape and th_f.shape == th_r.shape
+        np.testing.assert_allclose(th_f.sum(1), 1.0, atol=1e-5)
+        np.testing.assert_allclose(th_f, th_r, atol=0.02)
+        np.testing.assert_allclose(th_f, theta_true, atol=0.05)
+        # Poisson draws have variance ~X_ng*p (no multinomial constraint), so
+        # per-entry MC noise is larger than exact multinomial at high counts.
+        n_ret = (_OPTS["chain_length"] - _OPTS["burn_in"]) // _OPTS["thinning"]
+        se_bound = 6.0 * np.sqrt(2.0 * np.maximum(Z_r, 1.0) / n_ret) + 1.0
+        assert np.all(np.abs(Z_f - Z_r) <= se_bound)
+        assert float(np.corrcoef(Z_f.ravel(), Z_r.ravel())[0, 1]) > 0.998
+        assert np.all(np.isfinite(cv_f)) and np.all(cv_f >= 0)
+
+    def test_poisson_triton_merged_tumor_and_conditional_stats(self):
+        rng = np.random.default_rng(33)
+        phi, X, theta_true = _make_batch(rng, N=6, K=6, G=120)
+        ref, fused = self._pair()
+        opts = dict(_OPTS, allocation_sampler="poisson")
+        s2t = np.array([0, 0, 1, 1, 2, 2], dtype=np.int32)
+        Zm, th, cv, _ = fused.run_all_joint_merged(X, phi, opts, s2t, n_types=3)
+        assert Zm.shape == (6, 120, 3)
+        np.testing.assert_allclose(th, theta_true, atol=0.05)
+        assert np.all(np.isfinite(cv))
+
+        # Theta-only & tumor pass
+        th_r, _ = ref.run_all_theta_only(X, phi, opts)
+        th_f, _ = fused.run_all_theta_only(X, phi, opts)
+        np.testing.assert_allclose(th_f, th_r, atol=0.02)
+
+        # Conditional stats
+        phi_c, X_c, _, theta_fixed, fixed_mask = self._conditional_batch(rng)
+        Z_gt_r, th_cr, _, _ = ref.run_all_joint_conditional_stats(
+            X_c, phi_c, opts, theta_fixed, fixed_mask
+        )
+        Z_gt_f, th_cf, _, _ = fused.run_all_joint_conditional_stats(
+            X_c, phi_c, opts, theta_fixed, fixed_mask
+        )
+        assert Z_gt_f.shape == Z_gt_r.shape
+        np.testing.assert_allclose(th_cf, th_cr, atol=0.02)
+        np.testing.assert_allclose(th_cf[:, fixed_mask], theta_fixed[:, fixed_mask], atol=1e-5)
+
+
+@triton_cuda_only
+class TestKernelPoisson:
+    """Per-draw Poisson(lam) distribution checks across Knuth and PTRS regimes."""
+
+    @staticmethod
+    def _poisson_draws(lam: float, G: int, seed: int) -> np.ndarray:
+        # K=1 with phi=1, theta=1, X=lam gives rate lam_0 = lam on every gene.
+        phi = torch.ones((1, G), device="cuda", dtype=torch.float32)
+        theta = torch.ones((1, 1), device="cuda", dtype=torch.float32)
+        X = torch.full((1, G), float(lam), device="cuda", dtype=torch.float32)
+        Z_nk = torch.zeros((1, 1), device="cuda", dtype=torch.float64)
+        Z_sum = torch.zeros((1, G, 1), device="cuda", dtype=torch.float64)
+        triton_gibbs.triton_gibbs_z(phi, theta, X, Z_nk, Z_sum, seed, poisson=True)
+        torch.cuda.synchronize()
+        assert torch.equal(Z_nk, Z_sum.sum(1))
+        return Z_sum[0, :, 0].cpu().numpy()
+
+    @pytest.mark.parametrize(
+        "lam",
+        [0.0, 0.05, 1.0, 5.0, 9.9, 10.0, 25.0, 500.0, 1e4, 1e6, 3e6],
+    )
+    def test_moments(self, lam):
+        G = 1_000_000
+        draws = self._poisson_draws(lam, G, seed=int(lam * 100 + 13))
+        assert draws.min() >= 0
+        assert np.array_equal(draws, np.round(draws))
+        if lam == 0.0:
+            assert draws.max() == 0.0
+            return
+        se_mean = math.sqrt(lam / G)
+        assert abs(draws.mean() - lam) < 5 * se_mean + 1e-12
+        se_var = math.sqrt((2.0 * lam * lam + lam) / G)
+        assert abs(draws.var() - lam) < 6 * se_var
+
+    @pytest.mark.parametrize("lam", [0.5, 4.5, 12.0, 25.0])
+    def test_pmf_chi_square(self, lam):
+        G = 400_000
+        draws = self._poisson_draws(lam, G, seed=777).astype(np.int64)
+        observed = np.bincount(draws, minlength=int(draws.max()) + 1)
+        ks = np.arange(observed.shape[0])
+        expected = G * np.exp(
+            -lam + ks * math.log(lam) - np.array([math.lgamma(int(k) + 1) for k in ks])
+        )
+        keep = expected >= 20
+        chi2 = (((observed[keep] - expected[keep]) ** 2) / expected[keep]).sum()
+        dof = int(keep.sum()) - 1
+        assert chi2 < dof + 6 * math.sqrt(2 * dof) + 10

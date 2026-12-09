@@ -278,8 +278,9 @@ def _bench_gibbs_ablation(
     variants = [
         ("triton_exact_merged", True, "exact", True),
         ("triton_exact_full_z", True, "exact", False),
+        ("triton_poisson_merged", True, "poisson", True),
         ("torch_exact_notriton", False, "exact", False),
-        ("torch_poisson", False, "poisson", False),
+        ("torch_poisson_notriton", False, "poisson", False),
     ]
     rows: list[dict[str, Any]] = []
     for label, use_triton, alloc, merged in variants:

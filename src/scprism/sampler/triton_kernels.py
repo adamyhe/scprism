@@ -278,6 +278,91 @@ if _TRITON_AVAILABLE:
             acc += tl.sum(phi_tile * y[None, :], axis=1)
         tl.store(z_ptr + pid_n * stride_z_n + k_offsets * stride_z_k, acc, mask=k_mask)
 
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_G": 128}, num_warps=2),
+            triton.Config({"BLOCK_G": 256}, num_warps=4),
+            triton.Config({"BLOCK_G": 512}, num_warps=4),
+            triton.Config({"BLOCK_G": 1024}, num_warps=8),
+            triton.Config({"BLOCK_G": 2048}, num_warps=8),
+        ],
+        key=["G", "K_env"],
+    )
+    @triton.jit
+    def _fused_z_tumor_kernel(
+        psi_mal_ptr,  # (N, G)
+        psi_env_ptr,  # (K_env, G) shared
+        offset_ptr,  # (N,) per-sample InstaPrism positive offset
+        theta_ptr,  # (N, K_env + 1)
+        x_ptr,  # (N, G)
+        z_ptr,  # (N, K_env + 1)
+        K_env,
+        G,
+        stride_mal_n,
+        stride_mal_g,
+        stride_env_k,
+        stride_env_g,
+        stride_theta_n,
+        stride_theta_k,
+        stride_x_n,
+        stride_x_g,
+        stride_z_n,
+        stride_z_k,
+        eps,
+        BLOCK_K_ENV: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        """Factored tumor-mode fused Z kernel: avoids materializing ``(N, K, G)`` ``phi``.
+
+        Row 0 of sample ``n``'s reference is ``psi_mal[n, g] + offset[n]``;
+        rows ``1..K_env`` are the shared ``psi_env[k, g] + offset[n]`` (which
+        stay resident in L2 across samples instead of streaming N copies).
+        """
+        pid_n = tl.program_id(0)
+        off_n = tl.load(offset_ptr + pid_n)
+        th_mal = tl.load(theta_ptr + pid_n * stride_theta_n)
+        k_offsets = tl.arange(0, BLOCK_K_ENV)
+        k_mask = k_offsets < K_env
+        th_env = tl.load(
+            theta_ptr + pid_n * stride_theta_n + (k_offsets + 1) * stride_theta_k,
+            mask=k_mask,
+            other=0.0,
+        )
+        acc_mal = 0.0
+        acc_env = tl.zeros((BLOCK_K_ENV,), dtype=tl.float32)
+        for g_start in range(0, G, BLOCK_G):
+            g_offsets = g_start + tl.arange(0, BLOCK_G)
+            g_mask = g_offsets < G
+            mal_g = tl.load(
+                psi_mal_ptr + pid_n * stride_mal_n + g_offsets * stride_mal_g,
+                mask=g_mask,
+                other=0.0,
+            )
+            mal_g = tl.where(g_mask, mal_g + off_n, 0.0)
+            env_ptrs = (
+                psi_env_ptr
+                + k_offsets[:, None] * stride_env_k
+                + g_offsets[None, :] * stride_env_g
+            )
+            valid_kg = k_mask[:, None] & g_mask[None, :]
+            env_tile = tl.load(env_ptrs, mask=valid_kg, other=0.0)
+            env_tile = tl.where(valid_kg, env_tile + off_n, 0.0)
+            denom = mal_g * th_mal + tl.sum(env_tile * th_env[:, None], axis=0)
+            x = tl.load(
+                x_ptr + pid_n * stride_x_n + g_offsets * stride_x_g,
+                mask=g_mask,
+                other=0.0,
+            )
+            y = x / tl.maximum(denom, eps)
+            acc_mal += tl.sum(mal_g * y, axis=0)
+            acc_env += tl.sum(env_tile * y[None, :], axis=1)
+        tl.store(z_ptr + pid_n * stride_z_n, acc_mal)
+        tl.store(
+            z_ptr + pid_n * stride_z_n + (k_offsets + 1) * stride_z_k,
+            acc_env,
+            mask=k_mask,
+        )
+
 
 def triton_denom_y(
     phi: torch.Tensor, theta: torch.Tensor, x: torch.Tensor, eps: float = 1e-40
@@ -379,5 +464,49 @@ def triton_fused_z(
         z.stride(1),
         eps,
         BLOCK_K=block_k,
+    )
+    return z
+
+
+def triton_fused_z_tumor(
+    psi_mal: torch.Tensor,
+    psi_env: torch.Tensor,
+    offset: torch.Tensor,
+    theta: torch.Tensor,
+    x: torch.Tensor,
+    eps: float = 1e-40,
+) -> torch.Tensor:
+    """Factored tumor-mode single-pass Z kernel reading ``psi_mal`` + shared ``psi_env``.
+
+    Avoids materializing a dense ``(N, K, G)`` reference tensor on GPU.
+    """
+    n, g = psi_mal.shape
+    k_env = psi_env.shape[0]
+    k = k_env + 1
+    z = torch.empty((n, k), device=psi_mal.device, dtype=psi_mal.dtype)
+    block_k_env = max(1, triton.next_power_of_2(k_env))
+    off_1d = offset.reshape(n).contiguous()
+    grid = (n,)
+    _fused_z_tumor_kernel[grid](
+        psi_mal,
+        psi_env,
+        off_1d,
+        theta,
+        x,
+        z,
+        k_env,
+        g,
+        psi_mal.stride(0),
+        psi_mal.stride(1),
+        psi_env.stride(0),
+        psi_env.stride(1),
+        theta.stride(0),
+        theta.stride(1),
+        x.stride(0),
+        x.stride(1),
+        z.stride(0),
+        z.stride(1),
+        eps,
+        BLOCK_K_ENV=block_k_env,
     )
     return z

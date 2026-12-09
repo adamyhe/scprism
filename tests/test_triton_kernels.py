@@ -195,3 +195,26 @@ class TestTritonKernelCorrectness:
         y_reference = self._reference_denom_y(phi, theta, x)
         z_reference = self._reference_z(y_reference, phi)
         torch.testing.assert_close(z_fused, z_reference, atol=1e-4, rtol=1e-4)
+
+    def test_fused_z_tumor_matches_reference(self):
+        rng = np.random.default_rng(1007)
+        n, k_env, g = 8, 5, 317
+        psi_mal = torch.tensor(
+            rng.dirichlet(np.ones(g), size=n), device="cuda", dtype=torch.float32
+        )
+        psi_env = torch.tensor(
+            rng.dirichlet(np.ones(g), size=k_env), device="cuda", dtype=torch.float32
+        )
+        offset = torch.tensor(
+            rng.uniform(1e-7, 1e-5, size=(n,)), device="cuda", dtype=torch.float32
+        )
+        theta = torch.tensor(
+            rng.dirichlet(np.ones(k_env + 1), size=n), device="cuda", dtype=torch.float32
+        )
+        x = torch.tensor(rng.poisson(50, size=(n, g)), device="cuda", dtype=torch.float32)
+        z_tumor = triton_kernels.triton_fused_z_tumor(psi_mal, psi_env, offset, theta, x)
+        phi_dense = torch.cat(
+            [psi_mal.unsqueeze(1), psi_env.unsqueeze(0).expand(n, -1, -1)], dim=1
+        ) + offset[:, None, None]
+        z_ref = triton_kernels.triton_fused_z(phi_dense, theta, x)
+        torch.testing.assert_close(z_tumor, z_ref, atol=1e-4, rtol=1e-4)

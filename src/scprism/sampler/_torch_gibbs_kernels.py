@@ -97,6 +97,8 @@ if _TORCH_AVAILABLE:
         n_types: int = 0,
         z_gt_only: bool = False,
         psi_mal: "torch.Tensor | None" = None,
+        use_poisson: bool = False,
+        return_ntg_fp64: bool = False,
     ) -> "tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]":
         """Shared chain loop for the fused Triton exact-multinomial path.
 
@@ -130,15 +132,24 @@ if _TORCH_AVAILABLE:
         )
         if conditional is None:
             theta = torch.full((N, K), 1.0 / K, device=device, dtype=torch.float32)
+            free_sel: "slice | torch.Tensor | None" = None
         else:
             theta_fixed, fixed_mask, free_idx, tau = conditional
             tau32 = tau.to(torch.float32).unsqueeze(1)  # (N, 1)
             K_free = free_idx.numel()
+            free_list = free_idx.tolist()
+            # Use a zero-copy slice when free columns are contiguous (the
+            # learn_embedding case: 0..K_free-1) to avoid GPU gather/scatter.
+            free_sel = (
+                slice(free_list[0], free_list[-1] + 1)
+                if free_list == list(range(free_list[0], free_list[-1] + 1))
+                else free_idx
+            )
             # Loop-invariant, hoisted to avoid a device sync per iteration.
             tau_has_free = bool(tau.max().item() > 0.0)
             theta = torch.zeros(N, K, device=device, dtype=torch.float32)
             theta[:, fixed_mask] = theta_fixed[:, fixed_mask].to(torch.float32)
-            theta[:, free_idx] = tau32 / K_free
+            theta[:, free_sel] = tau32 / K_free
         Z_nk = torch.zeros(N, K, device=device, dtype=sum_dtype)
         Z_sum_raw: torch.Tensor | None = None
         if not accumulate_z:
@@ -163,9 +174,9 @@ if _TORCH_AVAILABLE:
         total_buf = (
             torch.empty((N, G), device=device, dtype=torch.float32) if use_gemm_total else None
         )
-        # Draw high-mass categories first when K is large so remaining counts
-        # exhaust early across the K loop (exact same multinomial distribution).
-        use_sorted_k = K > 8 and psi_mal32 is None and phi32.ndim == 2
+        # Draw high-mass categories first when K is large in exact multinomial
+        # mode so remaining counts exhaust early across the K loop.
+        use_sorted_k = (not use_poisson) and K > 8 and psi_mal32 is None and phi32.ndim == 2
         theta_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
         theta2_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
         n_retained = 0
@@ -197,23 +208,24 @@ if _TORCH_AVAILABLE:
                 psi_mal=psi_mal32,
                 total=total_buf,
                 order=order,
+                poisson=use_poisson,
             )
             if conditional is None:
-                gammas = torch._standard_gamma(Z_nk.to(torch.float32) + alpha)
+                gammas = torch._standard_gamma(Z_nk.to(torch.float32).add_(alpha))
                 gamma_sum = gammas.sum(dim=1, keepdim=True)
-                theta.copy_(
-                    torch.where(gamma_sum > 0, gammas / gamma_sum.clamp(min=1e-30), 1.0 / K)
-                )
+                pos = gamma_sum > 0
+                gammas.div_(gamma_sum.clamp_(min=1e-30))
+                theta.copy_(torch.where(pos, gammas, 1.0 / K))
             elif tau_has_free:
-                gammas = torch._standard_gamma(Z_nk[:, free_idx].to(torch.float32) + alpha)
+                assert free_sel is not None
+                gammas = torch._standard_gamma(Z_nk[:, free_sel].to(torch.float32).add_(alpha))
                 gamma_sum = gammas.sum(dim=1, keepdim=True)
-                theta[:, free_idx] = torch.where(
-                    gamma_sum > 0,
-                    tau32 * gammas / gamma_sum.clamp(min=1e-30),
-                    tau32 / K_free,
-                )
+                pos = gamma_sum > 0
+                gammas.mul_(tau32).div_(gamma_sum.clamp_(min=1e-30))
+                theta[:, free_sel] = torch.where(pos, gammas, tau32 / K_free)
             else:
-                theta[:, free_idx] = 0.0
+                assert free_sel is not None
+                theta[:, free_sel] = 0.0
             if retain:
                 theta64 = theta.to(sum_dtype)
                 theta_sum += theta64
@@ -234,6 +246,11 @@ if _TORCH_AVAILABLE:
                 Z_sum.div_(n_retained)
                 Z_mean = Z_sum.T.contiguous()  # (G, K) fp64
                 del Z_sum
+            elif return_ntg_fp64:
+                assert Z_sum_raw is not None
+                Z_sum_raw.div_(n_retained)
+                Z_mean = Z_sum_raw  # (N, T_OUT, G) fp64; caller copies/transposes in slices
+                del Z_sum
             else:
                 assert Z_sum_raw is not None
                 Z_sum_raw.div_(n_retained)
@@ -252,6 +269,8 @@ if _TORCH_AVAILABLE:
         burn_in: int,
         thinning: int,
         alpha: float,
+        use_poisson: bool = False,
+        return_ntg_fp64: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
         Z_mean, theta_mean, theta_cv = _fused_gibbs_chain(
             X,
@@ -263,6 +282,8 @@ if _TORCH_AVAILABLE:
             accumulate_z=True,
             state_to_type=state_to_type,
             n_types=n_types,
+            use_poisson=use_poisson,
+            return_ntg_fp64=return_ntg_fp64,
         )
         assert Z_mean is not None
         return Z_mean, theta_mean, theta_cv
@@ -275,6 +296,7 @@ if _TORCH_AVAILABLE:
         burn_in: int,
         thinning: int,
         alpha: float,
+        use_poisson: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor]":
         _, theta_mean, theta_cv = _fused_gibbs_chain(
             X,
@@ -285,6 +307,7 @@ if _TORCH_AVAILABLE:
             alpha,
             accumulate_z=False,
             psi_mal=psi_mal,
+            use_poisson=use_poisson,
         )
         return theta_mean, theta_cv
 
@@ -297,6 +320,7 @@ if _TORCH_AVAILABLE:
         burn_in: int,
         thinning: int,
         alpha: float,
+        use_poisson: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
         fixed_mask, free_idx, tau = _conditional_free_setup(X, phi, theta_fixed, fixed_mask)
         Z_gt, theta_mean, theta_cv = _fused_gibbs_chain(
@@ -309,6 +333,7 @@ if _TORCH_AVAILABLE:
             accumulate_z=True,
             conditional=(theta_fixed, fixed_mask, free_idx, tau),
             z_gt_only=True,
+            use_poisson=use_poisson,
         )
         assert Z_gt is not None
         return Z_gt, theta_mean, theta_cv
@@ -320,9 +345,19 @@ if _TORCH_AVAILABLE:
         burn_in: int,
         thinning: int,
         alpha: float,
+        use_poisson: bool = False,
+        return_ntg_fp64: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
         Z_mean, theta_mean, theta_cv = _fused_gibbs_chain(
-            X, phi, chain_length, burn_in, thinning, alpha, accumulate_z=True
+            X,
+            phi,
+            chain_length,
+            burn_in,
+            thinning,
+            alpha,
+            accumulate_z=True,
+            use_poisson=use_poisson,
+            return_ntg_fp64=return_ntg_fp64,
         )
         assert Z_mean is not None
         return Z_mean, theta_mean, theta_cv
@@ -334,9 +369,17 @@ if _TORCH_AVAILABLE:
         burn_in: int,
         thinning: int,
         alpha: float,
+        use_poisson: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor]":
         _, theta_mean, theta_cv = _fused_gibbs_chain(
-            X, phi, chain_length, burn_in, thinning, alpha, accumulate_z=False
+            X,
+            phi,
+            chain_length,
+            burn_in,
+            thinning,
+            alpha,
+            accumulate_z=False,
+            use_poisson=use_poisson,
         )
         return theta_mean, theta_cv
 
@@ -349,6 +392,7 @@ if _TORCH_AVAILABLE:
         burn_in: int,
         thinning: int,
         alpha: float,
+        use_poisson: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
         fixed_mask, free_idx, tau = _conditional_free_setup(X, phi, theta_fixed, fixed_mask)
         Z_mean, theta_mean, theta_cv = _fused_gibbs_chain(
@@ -360,6 +404,7 @@ if _TORCH_AVAILABLE:
             alpha,
             accumulate_z=True,
             conditional=(theta_fixed, fixed_mask, free_idx, tau),
+            use_poisson=use_poisson,
         )
         assert Z_mean is not None
         return Z_mean, theta_mean, theta_cv
@@ -383,8 +428,10 @@ if _TORCH_AVAILABLE:
 
         Returns (Z_mean: (N,G,K), theta_mean: (N,K), theta_cv: (N,K)).
         """
-        if use_triton and not use_poisson:
-            return _gibbs_joint_batch_triton(X, phi, chain_length, burn_in, thinning, alpha)
+        if use_triton:
+            return _gibbs_joint_batch_triton(
+                X, phi, chain_length, burn_in, thinning, alpha, use_poisson=use_poisson
+            )
         N, G = X.shape
         K = phi.shape[0]
         device, dtype = X.device, X.dtype
@@ -486,8 +533,10 @@ if _TORCH_AVAILABLE:
 
         Returns (theta_mean: (N,K), theta_cv: (N,K)).
         """
-        if use_triton and not use_poisson:
-            return _gibbs_theta_batch_triton(X, phi, chain_length, burn_in, thinning, alpha)
+        if use_triton:
+            return _gibbs_theta_batch_triton(
+                X, phi, chain_length, burn_in, thinning, alpha, use_poisson=use_poisson
+            )
         N, G = X.shape
         K = phi.shape[-2]
         device, dtype = X.device, X.dtype
@@ -559,9 +608,17 @@ if _TORCH_AVAILABLE:
 
         ``use_triton`` as in ``_gibbs_joint_batch``.
         """
-        if use_triton and not use_poisson:
+        if use_triton:
             return _gibbs_joint_conditional_batch_triton(
-                X, phi, theta_fixed, fixed_mask, chain_length, burn_in, thinning, alpha
+                X,
+                phi,
+                theta_fixed,
+                fixed_mask,
+                chain_length,
+                burn_in,
+                thinning,
+                alpha,
+                use_poisson=use_poisson,
             )
         fixed_mask, free_idx, tau = _conditional_free_setup(X, phi, theta_fixed, fixed_mask)
         N, G = X.shape

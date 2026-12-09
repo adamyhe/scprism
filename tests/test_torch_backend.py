@@ -1654,14 +1654,12 @@ class TestTumorStructuredFixedPoint:
         assert (N, K, G) not in seen, f"dense per-sample reference was built: {seen}"
         assert all(len(shape) <= 2 for shape in seen), seen
 
-    def test_triton_gate_routes_to_the_dense_path(self):
-        """Triton consumes a dense (n, K, G) reference, so its gate must win.
+    def test_triton_tumor_stays_on_factored_path(self):
+        """Even above ``_MIN_TRITON_N``, tumor mode stays factored (never builds ``(n, K, G)``).
 
-        The structured path never builds that tensor, and the two are
-        mutually exclusive. This asserts the routing without invoking Triton
-        (unavailable on CPU): ``_theta_fn`` is stubbed and its ``phi``
-        argument inspected. ``_MIN_TRITON_N`` is 500, calibrated against the
-        dense path on an A100 -- see ``run_all_theta_only_tumor``.
+        ``triton_fused_z_tumor`` reads ``psi_mal`` + shared ``psi_env`` directly
+        through ``_theta_tumor_fn(..., use_triton=True)``, avoiding the dense
+        ``(n, K, G)`` reference tensor entirely.
         """
         from scprism.sampler.torch_backend import TorchInstaPrismBackend
 
@@ -1674,10 +1672,10 @@ class TestTumorStructuredFixedPoint:
         K = psi_env.shape[0] + 1
 
         backend = TorchInstaPrismBackend(device="cpu", dtype=torch.float32)
-        seen: list[tuple[int, ...]] = []
+        seen_dense: list[tuple[int, ...]] = []
 
         def stub_theta_fn(X_t, phi_t, *a, **kw):
-            seen.append(tuple(phi_t.shape))
+            seen_dense.append(tuple(phi_t.shape))
             n = X_t.shape[0]
             return (
                 torch.full((n, K), 1.0 / K, dtype=X_t.dtype),
@@ -1685,26 +1683,23 @@ class TestTumorStructuredFixedPoint:
             )
 
         backend._theta_fn = stub_theta_fn
-        tumor_calls: list[int] = []
+        tumor_flags: list[bool] = []
         real_tumor_fn = backend._theta_tumor_fn
         backend._theta_tumor_fn = lambda *a, **kw: (
-            tumor_calls.append(1),
+            tumor_flags.append(bool(kw.get("use_triton", False))),
             real_tumor_fn(*a, **kw),
         )[1]
 
-        # Triton unavailable (the CPU default): structured path, no dense phi.
         assert backend._use_triton is False
         backend.run_all_theta_only_tumor(X, psi_mal, psi_env, self._opts())
-        assert seen == []
-        assert tumor_calls
+        assert seen_dense == []
+        assert tumor_flags == [False]
 
-        # Triton gate open: dense (n, K, G) reference, via _theta_fn.
         backend._use_triton = True
-        tumor_calls.clear()
+        tumor_flags.clear()
         backend.run_all_theta_only_tumor(X, psi_mal, psi_env, dict(max_iter=2, tol=0.0))
-        assert seen, "expected the dense path when the Triton gate fires"
-        assert all(len(shape) == 3 and shape[1] == K for shape in seen), seen
-        assert tumor_calls == []
+        assert seen_dense == [], "tumor mode must never materialize dense (n, K, G)"
+        assert tumor_flags == [True]
 
 
 @triton_cuda_only

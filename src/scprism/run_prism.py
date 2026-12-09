@@ -429,8 +429,21 @@ def _expected_z_stats(
 
         options = backend_obj.normalize_options(inference_options)
         chunk_size = cast("int | None", options.get("chunk_size"))
+        get_cached = getattr(backend_obj, "_get_cached", None)
+        X_t_cached = get_cached(X, "X") if get_cached is not None else None
+        stage_fn = getattr(backend_obj, "_to", None)
         return _expected_z_stats_torch(
-            X, phi_gk, theta_NK, state_order, type_start, device, dtype, mal_idx, chunk_size
+            X,
+            phi_gk,
+            theta_NK,
+            state_order,
+            type_start,
+            device,
+            dtype,
+            mal_idx,
+            chunk_size,
+            X_t_cached=X_t_cached,
+            stage_fn=stage_fn,
         )
 
     from .sampler._allocation import expected_z_stats
@@ -514,7 +527,6 @@ def _initial_posteriors(
             not keep_cell_state_z
             and run_merged is not None
             and bool(getattr(backend_obj, "uses_triton", False))
-            and inference_options.get("allocation_sampler", "exact") != "poisson"
         )
         if use_merged_triton:
             state_order, type_start, cell_types = merge_plan(

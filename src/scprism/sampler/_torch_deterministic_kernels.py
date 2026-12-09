@@ -24,6 +24,7 @@ if _TORCH_AVAILABLE:
     from .triton_kernels import (
         triton_batch_size_supported,
         triton_fused_z,
+        triton_fused_z_tumor,
         triton_shape_supported,
     )
 
@@ -63,7 +64,7 @@ if _TORCH_AVAILABLE:
         zero_mass = _zero_mass_genes(phi)
         if not bool(zero_mass.any()):
             return X
-        return torch.where(zero_mass, torch.zeros_like(X), X)
+        return torch.where(zero_mass, 0.0, X)
 
     def _live_gene_index(
         X: "torch.Tensor",
@@ -191,7 +192,9 @@ if _TORCH_AVAILABLE:
         # holds, and ``Y`` is read twice below but never written.
         Y = torch.div(X, denom, out=denom)
         Z_env_sum = torch.matmul(Y, psi_env_aug)  # (N, K_env + 1): [Z_env | sum_g Y]
-        Z_mal = (Y * psi_mal).sum(dim=1, keepdim=True)
+        # Y is dead after Z_mal, so multiply in place to avoid a second (N, G) buffer.
+        Y.mul_(psi_mal)
+        Z_mal = Y.sum(dim=1, keepdim=True)
         if offset is None:
             Z = torch.cat([Z_mal, Z_env_sum[:, :K_env]], dim=1)
         else:
@@ -301,9 +304,10 @@ if _TORCH_AVAILABLE:
         would have computed for that sample alone.
         """
         dims = tuple(range(1, phi.ndim)) if phi.ndim == 3 else tuple(range(phi.ndim))
-        masked = torch.where(phi > 0, phi, torch.full_like(phi, torch.inf))
+        inf = torch.tensor(torch.inf, device=phi.device, dtype=phi.dtype)
+        masked = torch.where(phi > 0, phi, inf)
         offset = masked.amin(dim=dims, keepdim=True)
-        offset = torch.where(torch.isfinite(offset), offset, torch.full_like(offset, 1e-40))
+        offset = torch.where(torch.isfinite(offset), offset, 1e-40)
         return phi + offset
 
     def _instaprism_theta_tumor_torch(
@@ -315,6 +319,7 @@ if _TORCH_AVAILABLE:
         alpha: float,
         check_every: int = 1,
         step_fn: "Any | None" = None,
+        use_triton: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor]":
         """Tumor-mode theta-only InstaPrism.
 
@@ -323,6 +328,46 @@ if _TORCH_AVAILABLE:
         ``_instaprism_theta_nb``), and the reference regularization it does
         use is the per-sample offset instead.
         """
+        offset = _instaprism_tumor_offset(psi_mal, psi_env)
+        if (
+            use_triton
+            and step_fn is None
+            and X.is_cuda
+            and X.dtype == torch.float32
+            and psi_env.shape[0] > 0
+            and triton_shape_supported(psi_env.shape[0] + 1)
+            and triton_batch_size_supported(X.shape[0])
+        ):
+            N = X.shape[0]
+            K = psi_env.shape[0] + 1
+            live = _live_gene_index(X, max_iter)
+            if live is not None:
+                X = X.index_select(1, live)
+                psi_mal = psi_mal.index_select(1, live)
+                psi_env = psi_env.index_select(1, live)
+            X_c = X.contiguous()
+            mal_c = psi_mal.contiguous()
+            env_c = psi_env.contiguous()
+            off_c = offset.reshape(N).contiguous()
+            floor = _denom_floor(X.dtype)
+            theta = torch.full((N, K), 1.0 / K, device=X.device, dtype=X.dtype)
+
+            def triton_step(state):
+                (th,) = state
+                Z = triton_fused_z_tumor(mal_c, env_c, off_c, th, X_c, eps=floor)
+                eta = th * Z
+                return (eta / eta.sum(dim=1, keepdim=True).clamp(min=floor),)
+
+            (theta,) = _iterate_fixed_point(
+                triton_step,
+                (theta,),
+                max_iter,
+                tol,
+                check_every,
+                graphable=False,
+            )
+            return _instaprism_stats_torch(theta)
+
         _, theta = _tumor_eta_theta_torch(
             X,
             psi_mal,
@@ -330,7 +375,7 @@ if _TORCH_AVAILABLE:
             max_iter,
             tol,
             0.0,
-            offset=_instaprism_tumor_offset(psi_mal, psi_env),
+            offset=offset,
             check_every=check_every,
             step_fn=step_fn,
         )
@@ -517,7 +562,7 @@ if _TORCH_AVAILABLE:
                 torch.where(
                     tau_col > 0,
                     tau_col * eta / eta_sum.clamp(min=floor),
-                    torch.zeros_like(eta),
+                    0.0,
                 ),
             )
 
@@ -527,7 +572,10 @@ if _TORCH_AVAILABLE:
 
         if z_gt_only:
             denom = torch.matmul(theta, phi_positive)
-            scale = torch.where(denom > 0, X / denom.clamp(min=floor), torch.zeros_like(X))
+            zero_denom = denom <= 0
+            denom.clamp_(min=floor)
+            scale = torch.div(X, denom, out=denom)
+            scale.masked_fill_(zero_denom, 0.0)
             Z_out = torch.matmul(scale.t(), theta) * phi_T
         else:
             Z_out = _deterministic_z_ngk(phi_T, theta, X)
