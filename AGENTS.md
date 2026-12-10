@@ -12,17 +12,18 @@ An R reference checkout may exist locally under `references/` in some developmen
 
 | Module | Purpose |
 |---|---|
-| `types.py` | Dataclasses for `Prism`, `RefPhi`, `RefTumor`, posterior outputs |
+| `types.py` | Public classes `Prism`, `SCPrism`, `EmbeddingResult`, `NMFControl`, plus `RefPhi`, `RefTumor`, and posterior dataclasses |
+| `pp.py` | Public preprocessing namespace (`scprism.pp`: `cleanup_genes`, `select_gene_type`, `get_exp_stat`, `select_marker`) |
 | `preprocessing.py` | Validation, normalization, sparse-indicator collapsing, bulk outlier filtering |
-| `new_prism.py` | `new_prism()` plus gene-cleanup helpers |
-| `run_prism.py` | Main orchestration for initial inference, reference update, and final theta pass |
-| `embedding.py` | Tumor embedding EM workflow (`learn_embedding`, `learn_embedding_nmf`) |
+| `new_prism.py` | Reference/mixture ingestion (`Prism.from_counts`) and gene-cleanup helpers |
+| `run_prism.py` | Main orchestration for initial inference, reference update, and final theta pass (`Prism.run`, `SCPrism.update_theta`, `SCPrism.rebuild_cell_type_z`) |
+| `embedding.py` | Tumor embedding EM workflow (`SCPrism.learn_embedding`, `SCPrism.learn_embedding_nmf`) |
 | `update_reference.py` | Reference updating logic |
 | `joint_post.py` | Posterior utilities such as state-to-type merging |
-| `extract.py` | Accessors: `get_fraction()`, `get_exp()`, `get_exp_stat()` |
+| `extract.py` | Accessors (`SCPrism.get_fraction`, `SCPrism.get_exp`, `scprism.pp.get_exp_stat`) |
 | `optimization/` | MAP/MLE objectives and Numba-accelerated `rcgminu` optimizer |
 | `sampler/` | Backend protocol and implementations (`NumpyGibbsBackend`, `TorchGibbsBackend`, `InstaPrismBackend`, `TorchInstaPrismBackend`) |
-| `anndata_api.py` | Optional AnnData interoperability layer (`new_prism_from_adata`, `scprism_to_adata`) |
+| `anndata_api.py` | AnnData I/O wrapper layer (`Prism.from_adata`, `SCPrism.to_adata`) |
 
 ## Backend Guidance
 

@@ -76,7 +76,7 @@ export TRITON_CACHE_DIR=/tmp/triton_cache
   kernels in current PyTorch releases.
 
 Long-running workflows and benchmark scripts are quiet by default. Pass
-`progress=True` in Python APIs such as `run_prism()` / `learn_embedding()`, or
+`progress=True` in Python APIs such as `prism.run()` / `res.learn_embedding()`, or
 use `--progress` on benchmark CLIs, to show progress bars.
 
 ## Standard test suite

@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import pandas as pd
+    import scipy.sparse
 
 
 @dataclass
@@ -81,6 +86,88 @@ class Prism:
     @property
     def gene_names(self) -> tuple[str, ...]:
         return self.phi_cell_type.gene_names
+
+    @classmethod
+    def from_counts(
+        cls,
+        reference: np.ndarray | scipy.sparse.spmatrix,
+        cell_type_labels: Sequence[str],
+        cell_state_labels: Sequence[str] | None,
+        mixture: np.ndarray | scipy.sparse.spmatrix,
+        ref_gene_names: Sequence[str],
+        mixture_gene_names: Sequence[str],
+        sample_names: Sequence[str] | None = None,
+        key: str | None = None,
+        outlier_cut: float = 0.01,
+        outlier_fraction: float = 0.1,
+        pseudo_min: float = 1e-8,
+    ) -> Prism:
+        """Construct a ``Prism`` from raw count matrices (dense or ``scipy.sparse``)."""
+        from .new_prism import new_prism
+
+        return new_prism(
+            reference=reference,
+            cell_type_labels=cell_type_labels,
+            cell_state_labels=cell_state_labels,
+            mixture=mixture,
+            ref_gene_names=ref_gene_names,
+            mixture_gene_names=mixture_gene_names,
+            sample_names=sample_names,
+            key=key,
+            outlier_cut=outlier_cut,
+            outlier_fraction=outlier_fraction,
+            pseudo_min=pseudo_min,
+        )
+
+    @classmethod
+    def from_adata(
+        cls,
+        reference_adata: Any,
+        mixture_adata: Any,
+        cell_type_key: str,
+        cell_state_key: str | None = None,
+        malignant_key: str | None = None,
+        counts_layer: str | None = None,
+        **kwargs: Any,
+    ) -> Prism:
+        """Construct a ``Prism`` directly from reference and mixture ``AnnData`` objects."""
+        from .anndata_api import new_prism_from_adata
+
+        return new_prism_from_adata(
+            reference_adata=reference_adata,
+            mixture_adata=mixture_adata,
+            cell_type_key=cell_type_key,
+            cell_state_key=cell_state_key,
+            malignant_key=malignant_key,
+            counts_layer=counts_layer,
+            **kwargs,
+        )
+
+    def run(
+        self,
+        n_jobs: int = 1,
+        update_gibbs: bool = True,
+        inference_options: Mapping[str, object] | None = None,
+        optimization_options: Mapping[str, object] | None = None,
+        method: str = "bayesprism",
+        backend: str | None = None,
+        progress: bool = False,
+        keep_cell_state_z: bool = False,
+    ) -> SCPrism:
+        """Run initial inference, optional reference update, and final theta estimation."""
+        from .run_prism import run_prism
+
+        return run_prism(
+            self,
+            n_jobs=n_jobs,
+            update_gibbs=update_gibbs,
+            inference_options=inference_options,
+            optimization_options=optimization_options,
+            method=method,
+            backend=backend,
+            progress=progress,
+            keep_cell_state_z=keep_cell_state_z,
+        )
 
 
 @dataclass
@@ -200,7 +287,7 @@ class JointPost:
 
 @dataclass
 class SCPrism:
-    """Full output of run_prism."""
+    """Full output of ``Prism.run()``."""
 
     prism: Prism
     posterior_initial_cell_state: JointPost
@@ -208,6 +295,138 @@ class SCPrism:
     reference_update: RefPhi | RefTumor | None
     posterior_theta_f: ThetaPost | None
     control_param: dict[str, Any]
+
+    def get_fraction(
+        self,
+        which_theta: str = "final",
+        state_or_type: str = "type",
+    ) -> pd.DataFrame:
+        """Extract posterior cell fractions as a labeled ``DataFrame``."""
+        from .extract import get_fraction
+
+        return get_fraction(self, which_theta=which_theta, state_or_type=state_or_type)
+
+    def get_exp(
+        self,
+        cell_name: str,
+        state_or_type: str = "type",
+    ) -> pd.DataFrame:
+        """Extract allocated expression counts for one cell type or cell state."""
+        from .extract import get_exp
+
+        return get_exp(self, cell_name=cell_name, state_or_type=state_or_type)
+
+    def rebuild_cell_type_z(
+        self,
+        cell_names: Sequence[str] | None = None,
+        n_jobs: int = 1,
+    ) -> np.ndarray:
+        """Reconstruct cell-type expected ``Z`` slices on demand (InstaPrism results)."""
+        from .run_prism import rebuild_cell_type_z
+
+        return rebuild_cell_type_z(self, cell_names=cell_names, n_jobs=n_jobs)
+
+    def update_theta(
+        self,
+        inference_options: Mapping[str, object] | None = None,
+        optimization_options: Mapping[str, object] | None = None,
+        method: str | None = None,
+        backend: str | None = None,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> SCPrism:
+        """Reuse the initial posterior and re-run reference updating and final theta."""
+        from .run_prism import update_theta
+
+        return update_theta(
+            self,
+            inference_options=inference_options,
+            optimization_options=optimization_options,
+            method=method,
+            backend=backend,
+            n_jobs=n_jobs,
+            progress=progress,
+        )
+
+    def learn_embedding(
+        self,
+        eta_prior: np.ndarray | pd.DataFrame | None = None,
+        cycle: int = 50,
+        inference_options: Mapping[str, object] | None = None,
+        optimization_options: Mapping[str, object] | None = None,
+        em_result: EmbeddingResult | None = None,
+        compute_elbo: bool | int = False,
+        method: str | None = None,
+        backend: str | None = None,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> EmbeddingResult:
+        """Learn shared malignant gene programs via conditional EM."""
+        from .embedding import learn_embedding
+
+        return learn_embedding(
+            self,
+            eta_prior=eta_prior,
+            cycle=cycle,
+            inference_options=inference_options,
+            optimization_options=optimization_options,
+            em_result=em_result,
+            compute_elbo=compute_elbo,
+            method=method,
+            backend=backend,
+            n_jobs=n_jobs,
+            progress=progress,
+        )
+
+    def learn_embedding_nmf(
+        self,
+        n_programs: int,
+        cycle: int = 50,
+        inference_options: Mapping[str, object] | None = None,
+        optimization_options: Mapping[str, object] | None = None,
+        nmf_control: NMFControl | None = None,
+        em_result: EmbeddingResult | None = None,
+        compute_elbo: bool | int = False,
+        method: str | None = None,
+        backend: str | None = None,
+        n_jobs: int = 1,
+        progress: bool = False,
+        **kwargs: Any,
+    ) -> EmbeddingResult:
+        """Initialize malignant programs with NMF and run conditional-EM embedding."""
+        from .embedding import learn_embedding_nmf
+
+        return learn_embedding_nmf(
+            self,
+            n_programs=n_programs,
+            cycle=cycle,
+            inference_options=inference_options,
+            optimization_options=optimization_options,
+            nmf_control=nmf_control,
+            em_result=em_result,
+            compute_elbo=compute_elbo,
+            method=method,
+            backend=backend,
+            n_jobs=n_jobs,
+            progress=progress,
+            **kwargs,
+        )
+
+    def to_adata(
+        self,
+        adata: Any,
+        which_theta: str = "final",
+        embedding_result: EmbeddingResult | None = None,
+    ) -> Any:
+        """Return a copy of ``adata`` annotated with scprism fractions, Z, and embeddings."""
+        from .anndata_api import scprism_to_adata
+
+        return scprism_to_adata(
+            self,
+            adata=adata,
+            which_theta=which_theta,
+            embedding_result=embedding_result,
+        )
 
 
 @dataclass

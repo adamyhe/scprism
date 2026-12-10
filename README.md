@@ -8,8 +8,8 @@
 
 ## Features
 
-- Full BayesPrism workflow: `new_prism()`, `run_prism()`, `update_theta()`, `get_fraction()`, `get_exp()`, `rebuild_cell_type_z()`, and preprocessing helpers (`cleanup_genes()`, `select_gene_type()`, `get_exp_stat()`, `select_marker()`).
-- Tumor-program embedding via conditional EM: `learn_embedding()` and `learn_embedding_nmf()`.
+- Full BayesPrism workflow via class methods on `Prism` (`Prism.from_counts()`, `Prism.from_adata()`, `prism.run()`) and `SCPrism` (`res.update_theta()`, `res.get_fraction()`, `res.get_exp()`, `res.rebuild_cell_type_z()`, `res.to_adata()`), plus scverse-style preprocessing helpers under `scprism.pp` (`cleanup_genes()`, `select_gene_type()`, `get_exp_stat()`, `select_marker()`).
+- Tumor-program embedding via conditional EM: `res.learn_embedding()` and `res.learn_embedding_nmf()`.
 - Two inference families across CPU and GPU:
 
 | Method | Backends | Notes |
@@ -17,7 +17,7 @@
 | `"bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Exact multinomial and optional `allocation_sampler="poisson"` Gibbs (fused Triton CUDA allocation + Dirichlet kernels on NVIDIA Volta+ GPUs) |
 | `"instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Deterministic fixed point matching R InstaPrism to ~1e-14 on CPU (BLAS GEMM / Numba CSR) + CUDA-graphed / factored Triton and MPS GPU |
 
-- Direct scverse / `AnnData` I/O (`new_prism_from_adata()`, `scprism_to_adata()`) without requiring `anndata` or `scanpy` as dependencies.
+- Direct scverse / `AnnData` I/O (`Prism.from_adata()`, `res.to_adata()`) without requiring `anndata` or `scanpy` as dependencies.
 - Verified against R BayesPrism and R InstaPrism reference outputs.
 
 ## Installation
@@ -44,7 +44,7 @@ For CUDA wheel troubleshooting (e.g., older drivers or Pascal-era GPUs), see [Te
 ```python
 import numpy as np
 
-from scprism import get_fraction, new_prism, run_prism
+from scprism import Prism
 
 reference = np.array(
     [
@@ -63,7 +63,7 @@ mixture = np.array(
     dtype=np.float64,
 )
 
-prism = new_prism(
+prism = Prism.from_counts(
     reference=reference,
     cell_type_labels=["A", "A", "B", "B"],
     cell_state_labels=["A_1", "A_2", "B_1", "B_2"],
@@ -75,16 +75,15 @@ prism = new_prism(
 )
 
 # BayesPrism Gibbs (exact multinomial):
-result = run_prism(
-    prism,
+result = prism.run(
     n_jobs=4,
     inference_options=dict(chain_length=500, burn_in=200, thinning=2, seed=1),
 )
 
 # Or fast deterministic InstaPrism (CPU or GPU via backend="torch"):
-result_fast = run_prism(prism, method="instaprism", backend="numpy", n_jobs=4)
+result_fast = prism.run(method="instaprism", backend="numpy", n_jobs=4)
 
-theta = get_fraction(result, which_theta="final")
+theta = result.get_fraction(which_theta="final")
 ```
 
 ## Tutorials

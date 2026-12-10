@@ -29,10 +29,7 @@ estimated (NaN-filled).
 Exact NumPy example:
 
 ```python
-from scprism import run_prism
-
-result = run_prism(
-    prism,
+result = prism.run(
     method="bayesprism",
     backend="numpy",
     inference_options=dict(

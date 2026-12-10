@@ -94,8 +94,8 @@ def test_numpy_backend_survives_threads_alongside_torch(torch_first):
             sample_names=tuple(f"n{i}" for i in range(N)),
         )
         for method in ("instaprism",):
-            scprism.run_prism(
-                prism, method=method, backend="numpy", n_jobs=8, update_gibbs=False
+            prism.run(
+                method=method, backend="numpy", n_jobs=8, update_gibbs=False
             )
         print("layer", numba.threading_layer())
         """
