@@ -10,6 +10,8 @@ from typing import Any, Callable
 
 import numpy as np
 
+from ._kernels import _cg_dots_nb, _step_and_changed_nb, _update_dir_nb
+
 
 def rcgminu(
     par: np.ndarray,
@@ -51,7 +53,7 @@ def rcgminu(
     ctrl_tol: float = float(ctrl["tol"])
     maxNA: int = ctrl["maxNA"]
 
-    bvec = np.array(par, dtype=np.float64)
+    bvec = np.array(par, dtype=np.float64, copy=True, order="C")
     n = len(bvec)
 
     maxfeval = round(np.sqrt(n + 1) * maxit)
@@ -61,6 +63,7 @@ def rcgminu(
     stepredn = 0.15
     acctol = 1e-4
     reltest = 100.0
+    fmax = float(np.finfo(float).max)
 
     # --- initial function evaluation ---
     try:
@@ -79,13 +82,15 @@ def rcgminu(
     keepgoing = True
     msg = "not finished"
 
-    t = np.zeros(n)
-    c = np.zeros(n)
+    t = np.zeros(n, dtype=np.float64)
+    c = np.zeros(n, dtype=np.float64)
     par_saved = bvec.copy()
+    trial = np.empty(n, dtype=np.float64)
+    bvec_f1 = np.empty(n, dtype=np.float64)
 
     while keepgoing and nan_count < maxNA:
-        t = np.zeros(n)
-        c = np.zeros(n)
+        t.fill(0.0)
+        c.fill(0.0)
 
         while keepgoing and cycle < cyclimit and nan_count < maxNA:
             cycle += 1
@@ -104,7 +109,7 @@ def rcgminu(
                     "message": msg,
                 }
 
-            par_saved = bvec.copy()
+            par_saved, bvec = bvec, par_saved
             ig += 1
             if ig > maxit:
                 msg = f"Too many gradient evaluations (> {maxit})"
@@ -116,11 +121,8 @@ def rcgminu(
                     "message": msg,
                 }
 
-            g = np.asarray(gr(bvec, **fn_kwargs), dtype=np.float64)
-            g1 = float(np.dot(g, g - c))
-            g2 = float(np.dot(t, g - c))
-            gradsqr = float(np.dot(g, g))
-            c = g.copy()
+            g = np.ascontiguousarray(gr(par_saved, **fn_kwargs), dtype=np.float64)
+            g1, g2, gradsqr = _cg_dots_nb(g, t, c)
 
             g3 = 1.0  # default; updated below if g2 > 0
             if gradsqr > tol * (abs(fmin) + reltest):
@@ -136,28 +138,30 @@ def rcgminu(
             if g3 == 0.0 or cycle >= cyclimit:
                 fdiff = np.nan
                 cycle = 0
+                bvec[:] = par_saved
                 break
 
             # --- update search direction and do line search ---
-            t = t * g3 - g
-            gradproj = float(np.dot(t, g))
+            gradproj = _update_dir_nb(t, g, g3)
 
             steplength = oldstep * 1.5
             f = fmin
             changed = True
+            any_eval = False
             f1 = np.inf
 
             while f >= fmin and changed:
-                bvec_try = par_saved + steplength * t
-                changed = not np.array_equal(bvec_try + reltest, par_saved + reltest)
+                changed = _step_and_changed_nb(par_saved, t, steplength, reltest, trial)
                 if changed:
-                    bvec = bvec_try
+                    any_eval = True
+                    bvec, trial = trial, bvec
                     f = float(fn(bvec, **fn_kwargs))
                     ifn += 1
                     if np.isnan(f) or not np.isfinite(f):
-                        f = np.finfo(float).max
+                        f = fmax
                     if f < fmin:
                         f1 = f
+                        bvec_f1, bvec = bvec, bvec_f1
                     else:
                         savestep = steplength
                         steplength *= stepredn
@@ -169,10 +173,9 @@ def rcgminu(
                 newstep = 2.0 * (f - fmin - gradproj * steplength)
                 if newstep > 0.0:
                     newstep = -(gradproj * steplength * steplength / newstep)
-                bvec_q = par_saved + newstep * t
-                changed = not np.array_equal(bvec_q + reltest, par_saved + reltest)
+                changed = _step_and_changed_nb(par_saved, t, newstep, reltest, trial)
                 if changed:
-                    bvec = bvec_q
+                    bvec, trial = trial, bvec
                     f = float(fn(bvec, **fn_kwargs))
                     ifn += 1
 
@@ -183,7 +186,7 @@ def rcgminu(
                     oldstep = newstep
                 else:
                     if f1 < fmin:
-                        bvec = par_saved + steplength * t
+                        bvec, bvec_f1 = bvec_f1, bvec
                         accpoint = f1 <= fmin + gradproj * steplength * acctol
                         fdiff = fmin - f1
                         fmin = f1
@@ -197,6 +200,8 @@ def rcgminu(
                     keepgoing = False
                     break
             else:
+                if not any_eval:
+                    bvec[:] = par_saved
                 if cycle == 1:
                     msg = "Converged -- no progress on new CG cycle"
                     # Note: R has typo `keekpgoing` here — keepgoing intentionally NOT set

@@ -8,26 +8,14 @@ from collections.abc import Mapping
 import numba
 import numpy as np
 from joblib import Parallel, delayed
-from llvmlite import ir
 from numba import prange
-from numba.extending import intrinsic
 
 from .. import progress as progress_mod
 from .._threading import set_numba_threads
 from ..sampler._allocation import _parallel_is_safe
+from ._kernels import _exp_nonpos_f64, _fast_max_f64, _step_and_changed_nb, _update_dir_nb
 from .rcgminu import rcgminu
 from .transforms import transform_phi, transform_phi_t
-
-
-@intrinsic
-def _int64_to_float64(typingctx, val):  # type: ignore[no-untyped-def]
-    """Bitcast an int64 IEEE-754 exponent word to float64 (for SIMD exp)."""
-    sig = numba.types.float64(numba.types.int64)
-
-    def codegen(context, builder, signature, args):  # type: ignore[no-untyped-def]
-        return builder.bitcast(args[0], ir.DoubleType())
-
-    return sig, codegen
 
 _FLOAT64_EPS = float(np.finfo(np.float64).eps)
 _FLOAT64_MAX = float(np.finfo(np.float64).max)
@@ -150,85 +138,6 @@ def log_posterior_gamma_grad(
     return -(ll_grad + prior_grad)
 
 
-@numba.njit(cache=True)
-def _map_neg_log_posterior_nb(
-    gamma_t: np.ndarray,
-    phi_t_log: np.ndarray,
-    Z_gt_t: np.ndarray,
-    prior_num: float,
-    scratch: np.ndarray,
-) -> float:
-    """Numba port of ``log_posterior_gamma`` (unused ``phi_t`` arg dropped).
-
-    Written as explicit loops into caller-owned ``scratch`` (holding
-    ``phi_t_log + gamma_t``) rather than NumPy-style array expressions:
-    measured directly (see the numba-rcgminu-core review), array
-    expressions here allocate a fresh (G,) array on every one of the
-    ~500-1500 evaluations a single CG solve makes, which made that version
-    no faster than the plain-NumPy fallback it was meant to replace.
-    """
-    G = gamma_t.shape[0]
-    m = phi_t_log[0] + gamma_t[0]
-    scratch[0] = m
-    for i in range(1, G):
-        v = phi_t_log[i] + gamma_t[i]
-        scratch[i] = v
-        if v > m:
-            m = v
-    s = 0.0
-    for i in range(G):
-        s += np.exp(scratch[i] - m)
-    lse = m + np.log(s)
-    log_likelihood = 0.0
-    log_prior = 0.0
-    for i in range(G):
-        z = Z_gt_t[i]
-        if not np.isnan(z):
-            log_likelihood += z * (scratch[i] - lse)
-        log_prior += prior_num * gamma_t[i] * gamma_t[i]
-    return -(log_likelihood + log_prior)
-
-
-@numba.njit(cache=True)
-def _map_neg_log_posterior_grad_nb(
-    gamma_t: np.ndarray,
-    phi_t: np.ndarray,
-    Z_gt_t: np.ndarray,
-    Z_t_t: float,
-    prior_num: float,
-    out: np.ndarray,
-    scratch: np.ndarray,
-) -> None:
-    """Numba port of ``log_posterior_gamma_grad`` (unused ``phi_t_log`` dropped).
-
-    Writes into caller-owned ``out`` in place; ``scratch`` holds the
-    unnormalized softmax numerator. Same no-fresh-allocation rationale as
-    ``_map_neg_log_posterior_nb``.
-    """
-    G = gamma_t.shape[0]
-    stab = gamma_t[0]
-    for i in range(1, G):
-        if gamma_t[i] > stab:
-            stab = gamma_t[i]
-    s = 0.0
-    for i in range(G):
-        v = phi_t[i] * np.exp(gamma_t[i] - stab)
-        scratch[i] = v
-        s += v
-    for i in range(G):
-        psi_t = scratch[i] / s
-        out[i] = -((Z_gt_t[i] - Z_t_t * psi_t) + 2.0 * prior_num * gamma_t[i])
-
-
-@numba.njit(cache=True)
-def _arrays_differ_after_offset_nb(a: np.ndarray, b: np.ndarray, offset: float) -> bool:
-    """Numba port of ``not np.array_equal(a + offset, b + offset)``."""
-    for i in range(a.shape[0]):
-        if (a[i] + offset) != (b[i] + offset):
-            return True
-    return False
-
-
 @numba.njit(cache=True, fastmath={"reassoc", "contract"})
 def _map_eval_with_softmax_nb(
     gamma_t: np.ndarray,
@@ -245,13 +154,8 @@ def _map_eval_with_softmax_nb(
     ``stab = max_i gamma_t[i]``. That computes the exact ``w_out[i] =
     phi_t[i] * exp(gamma_t[i] - stab)`` vector that the gradient requires, so
     the next gradient evaluation at the accepted ``bvec`` needs zero ``exp()``
-    calls. Also fuses the ``Z . gamma`` and ``gamma . gamma`` passes into the
-    max scan (2 passes over G instead of 3, and no ``isnan`` check in the loop).
-
-    The ``exp(gamma_t[i] - stab)`` loop uses a branchless Cody-Waite range
-    reduction + degree-13 polynomial (<1 ULP in float64 for non-positive
-    inputs) so LLVM auto-vectorizes it with AVX-512/AVX2/NEON instead of
-    emitting scalar ``libm`` calls (~8x faster than ``math.exp``).
+    calls. Both passes auto-vectorize with AVX-512/AVX2/NEON via
+    ``_fast_max_f64`` and ``_exp_nonpos_f64``.
     """
     G = gamma_t.shape[0]
     stab = gamma_t[0]
@@ -259,74 +163,16 @@ def _map_eval_with_softmax_nb(
     g_sq = stab * stab
     for i in range(1, G):
         gi = gamma_t[i]
-        if gi > stab:
-            stab = gi
+        stab = _fast_max_f64(gi, stab)
         z_dot_gamma += Z_clean[i] * gi
         g_sq += gi * gi
 
-    INV_LN2 = 1.44269504088896340736
-    LN2_HI = 6.93147180369123816490e-01
-    LN2_LO = 1.90821492927058770002e-10
     s = 0.0
     for i in range(G):
-        x = gamma_t[i] - stab
-        valid = x > -708.0
-        xc = x if valid else -708.0
-        kf = np.floor(xc * INV_LN2 + 0.5)
-        k = np.int64(kf)
-        r = (xc - kf * LN2_HI) - kf * LN2_LO
-        p = 1.0 + r * (
-            1.0
-            + r
-            * (
-                0.5
-                + r
-                * (
-                    1.66666666666666657415e-01
-                    + r
-                    * (
-                        4.16666666666666643537e-02
-                        + r
-                        * (
-                            8.33333333333333321769e-03
-                            + r
-                            * (
-                                1.38888888888888894190e-03
-                                + r
-                                * (
-                                    1.98412698412698412698e-04
-                                    + r
-                                    * (
-                                        2.48015873015873015873e-05
-                                        + r
-                                        * (
-                                            2.75573192239858925107e-06
-                                            + r
-                                            * (
-                                                2.75573192239858882747e-07
-                                                + r
-                                                * (
-                                                    2.50521083854417202247e-08
-                                                    + r
-                                                    * (
-                                                        2.08767569878680989792e-09
-                                                        + r * 1.60590438368216145994e-10
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-        scale = _int64_to_float64((k + np.int64(1023)) << np.int64(52))
-        v = phi_t[i] * (p * scale) if valid else 0.0
+        v = phi_t[i] * _exp_nonpos_f64(gamma_t[i] - stab)
         w_out[i] = v
         s += v
+
     lse = stab + math.log(s)
     log_likelihood = z_dot_phi_log + z_dot_gamma - Z_sum_clean * lse
     log_prior = prior_num * g_sq
@@ -363,37 +209,6 @@ def _grad_and_dots_nb(
     return g1, g2, gradsqr
 
 
-@numba.njit(cache=True, fastmath={"reassoc", "contract"})
-def _update_dir_nb(t: np.ndarray, g: np.ndarray, g3: float) -> float:
-    """Update search direction ``t = t * g3 - g`` and return ``t . g`` (SIMD)."""
-    gradproj = 0.0
-    for i in range(t.shape[0]):
-        ti = t[i] * g3 - g[i]
-        t[i] = ti
-        gradproj += ti * g[i]
-    return gradproj
-
-
-@numba.njit(cache=True)
-def _step_and_changed_nb(
-    par_saved: np.ndarray,
-    t: np.ndarray,
-    steplength: float,
-    reltest: float,
-    trial: np.ndarray,
-) -> bool:
-    """Compute ``trial = par_saved + steplength * t`` and report whether it
-    differs from ``par_saved`` after adding ``reltest``, in a single pass."""
-    changed = False
-    for i in range(par_saved.shape[0]):
-        ps = par_saved[i]
-        tr = ps + steplength * t[i]
-        trial[i] = tr
-        if (tr + reltest) != (ps + reltest):
-            changed = True
-    return changed
-
-
 @numba.njit(cache=True)
 def _rcgminu_map_nb(
     phi_t: np.ndarray,
@@ -413,7 +228,7 @@ def _rcgminu_map_nb(
     and gradient inlined. Caches the unnormalized softmax ``w_cur`` / ``s_cur``
     produced by each function evaluation so the gradient at every accepted
     point needs zero ``exp()`` calls, fuses the gradient and CG inner-product
-    pass, and uses pointer swaps in the line search to avoid array copies.
+    pass, and uses zero-copy buffer swaps throughout the CG loop and line search.
     """
     n = phi_t.shape[0]
     maxfeval = round(math.sqrt(n + 1) * maxit)
@@ -447,6 +262,7 @@ def _rcgminu_map_nb(
     bvec_f1 = np.empty(n)
     w_cur = np.empty(n)
     w_f1 = np.empty(n)
+    w_trial = np.empty(n)
 
     f, s_cur = _map_eval_with_softmax_nb(
         bvec, phi_t, Z_clean, Z_sum_clean, z_dot_phi_log, prior_num, w_cur
@@ -474,7 +290,8 @@ def _rcgminu_map_nb(
                 convergence = 1
                 return par_saved, fmin, ifn, ig, convergence
 
-            par_saved[:] = bvec
+            # Zero-copy save of the current point; par_saved now holds the active iterate.
+            par_saved, bvec = bvec, par_saved
             ig += 1
             if ig > maxit:
                 convergence = 1
@@ -483,7 +300,7 @@ def _rcgminu_map_nb(
             # Fused gradient (reusing w_cur / s_cur from the last fn eval: zero
             # exp() calls) + Dai-Yuan / Hestenes-Stiefel dot products + c = g.
             g1, g2, gradsqr = _grad_and_dots_nb(
-                Z_gt_t, Z_t_t, w_cur, 1.0 / s_cur, prior_num, bvec, t, c, g
+                Z_gt_t, Z_t_t, w_cur, 1.0 / s_cur, prior_num, par_saved, t, c, g
             )
 
             g3 = 1.0
@@ -499,6 +316,7 @@ def _rcgminu_map_nb(
             if g3 == 0.0 or cycle >= cyclimit:
                 fdiff = np.nan
                 cycle = 0
+                bvec[:] = par_saved
                 break
 
             gradproj = _update_dir_nb(t, g, g3)
@@ -506,22 +324,26 @@ def _rcgminu_map_nb(
             steplength = oldstep * 1.5
             f = fmin
             changed = True
+            any_eval = False
             f1 = np.inf
 
             while f >= fmin and changed:
                 changed = _step_and_changed_nb(par_saved, t, steplength, reltest, trial)
                 if changed:
+                    any_eval = True
                     bvec, trial = trial, bvec
-                    f, s_cur = _map_eval_with_softmax_nb(
-                        bvec, phi_t, Z_clean, Z_sum_clean, z_dot_phi_log, prior_num, w_cur
+                    f, s_try = _map_eval_with_softmax_nb(
+                        bvec, phi_t, Z_clean, Z_sum_clean, z_dot_phi_log, prior_num, w_trial
                     )
+                    w_cur, w_trial = w_trial, w_cur
+                    s_cur = s_try
                     ifn += 1
                     if math.isnan(f) or not math.isfinite(f):
                         f = fmax
                     if f < fmin:
                         f1 = f
-                        bvec_f1[:] = bvec
-                        w_f1[:] = w_cur
+                        bvec_f1, bvec = bvec, bvec_f1
+                        w_f1, w_cur = w_cur, w_f1
                         s_f1 = s_cur
                     else:
                         savestep = steplength
@@ -537,9 +359,11 @@ def _rcgminu_map_nb(
                 changed = _step_and_changed_nb(par_saved, t, newstep, reltest, trial)
                 if changed:
                     bvec, trial = trial, bvec
-                    f, s_cur = _map_eval_with_softmax_nb(
-                        bvec, phi_t, Z_clean, Z_sum_clean, z_dot_phi_log, prior_num, w_cur
+                    f, s_try = _map_eval_with_softmax_nb(
+                        bvec, phi_t, Z_clean, Z_sum_clean, z_dot_phi_log, prior_num, w_trial
                     )
+                    w_cur, w_trial = w_trial, w_cur
+                    s_cur = s_try
                     ifn += 1
 
                 if f < min(fmin, f1):
@@ -564,6 +388,8 @@ def _rcgminu_map_nb(
                     keepgoing = False
                     break
             else:
+                if not any_eval:
+                    bvec[:] = par_saved
                 if cycle == 1:
                     break
 

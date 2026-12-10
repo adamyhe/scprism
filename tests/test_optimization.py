@@ -373,6 +373,39 @@ class TestOptimizePsiOneGamma:
         psi, val, gamma = optimize_psi_one_gamma(phi, Z_gt, ctrl)
         assert gamma.shape == (phi.shape[1],)
 
+    def test_numba_path_matches_trace_forced_generic_path(self):
+        rng = np.random.default_rng(15)
+        phi, Z_gt = self._make_problem(rng, T=4, G=30)
+        psi_nb, val_nb, gamma_nb = optimize_psi_one_gamma(
+            phi, Z_gt, dict(optimizer="MLE", n_jobs=1, trace=0)
+        )
+        psi_py, val_py, gamma_py = optimize_psi_one_gamma(
+            phi, Z_gt, dict(optimizer="MLE", n_jobs=1, trace=1)
+        )
+        np.testing.assert_allclose(psi_nb, psi_py, atol=1e-8, rtol=1e-6)
+        np.testing.assert_allclose(val_nb, val_py, atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(gamma_nb, gamma_py, atol=1e-6, rtol=1e-5)
+
+
+class TestSimdExpHelper:
+    def test_exp_nonpos_accuracy_and_underflow(self):
+        import numba
+
+        from scprism.optimization._kernels import _exp_nonpos_f64
+
+        @numba.njit
+        def _eval(xs: np.ndarray) -> np.ndarray:
+            out = np.empty_like(xs)
+            for i in range(xs.shape[0]):
+                out[i] = _exp_nonpos_f64(xs[i])
+            return out
+
+        xs = np.linspace(-707.5, 0.0, 10_000)
+        got = _eval(xs)
+        ref = np.exp(xs)
+        np.testing.assert_allclose(got, ref, rtol=1e-14, atol=0.0)
+        assert _eval(np.array([-708.0, -1000.0, -1e6])).tolist() == [0.0, 0.0, 0.0]
+
 
 # ---------------------------------------------------------------------------
 # get_mle_psi_mal
