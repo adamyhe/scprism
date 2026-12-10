@@ -1,6 +1,7 @@
 # scprism
 
 [![PyPI](https://img.shields.io/pypi/v/scprism.svg)](https://pypi.org/project/scprism/)
+[![Downloads](https://static.pepy.tech/badge/scprism)](https://pepy.tech/projects/scprism)
 [![CI](https://github.com/adamyhe/scprism/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adamyhe/scprism/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 

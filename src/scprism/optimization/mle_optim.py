@@ -6,15 +6,14 @@ import math
 
 import numba
 import numpy as np
+from threadpoolctl import threadpool_limits
 
+from ._kernels import _exp_nonpos_f64, _fast_max_f64, _step_and_changed_nb, _update_dir_nb
 from .map_optim import (
     _FLOAT64_EPS,
     _FLOAT64_MAX,
     OptimizationOptions,
-    _int64_to_float64,
     _logsumexp,
-    _step_and_changed_nb,
-    _update_dir_nb,
     normalize_optimization_options,
     rcgminu_options,
 )
@@ -83,76 +82,16 @@ def _mle_eval_with_exp_nb(
     z_dot_gamma = Z_g_sum[0] * stab
     for i in range(1, G):
         gi = gamma[i]
-        if gi > stab:
-            stab = gi
+        stab = _fast_max_f64(gi, stab)
         z_dot_gamma += Z_g_sum[i] * gi
 
-    INV_LN2 = 1.44269504088896340736
-    LN2_HI = 6.93147180369123816490e-01
-    LN2_LO = 1.90821492927058770002e-10
     for i in range(G):
-        x = gamma[i] - stab
-        valid = x > -708.0
-        xc = x if valid else -708.0
-        kf = np.floor(xc * INV_LN2 + 0.5)
-        k = np.int64(kf)
-        r = (xc - kf * LN2_HI) - kf * LN2_LO
-        p = 1.0 + r * (
-            1.0
-            + r
-            * (
-                0.5
-                + r
-                * (
-                    1.66666666666666657415e-01
-                    + r
-                    * (
-                        4.16666666666666643537e-02
-                        + r
-                        * (
-                            8.33333333333333321769e-03
-                            + r
-                            * (
-                                1.38888888888888894190e-03
-                                + r
-                                * (
-                                    1.98412698412698412698e-04
-                                    + r
-                                    * (
-                                        2.48015873015873015873e-05
-                                        + r
-                                        * (
-                                            2.75573192239858925107e-06
-                                            + r
-                                            * (
-                                                2.75573192239858882747e-07
-                                                + r
-                                                * (
-                                                    2.50521083854417202247e-08
-                                                    + r
-                                                    * (
-                                                        2.08767569878680989792e-09
-                                                        + r * 1.60590438368216145994e-10
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-        scale = _int64_to_float64((k + np.int64(1023)) << np.int64(52))
-        exp_out[i] = p * scale if valid else 0.0
+        exp_out[i] = _exp_nonpos_f64(gamma[i] - stab)
 
+    s_vec = phi @ exp_out
     lse_term = 0.0
     for t in range(T):
-        st = 0.0
-        for i in range(G):
-            st += phi[t, i] * exp_out[i]
+        st = s_vec[t]
         s_out[t] = st
         lse_term += Z_t_clean[t] * (stab + math.log(st))
     return -(z_dot_phi_log + z_dot_gamma - lse_term)
@@ -174,14 +113,12 @@ def _mle_grad_and_dots_nb(
     T, G = phi.shape
     for t in range(T):
         w_t[t] = Z_t[t] / s_cur[t]
+    acc = w_t @ phi
     g1 = 0.0
     g2 = 0.0
     gradsqr = 0.0
     for i in range(G):
-        acc = 0.0
-        for t in range(T):
-            acc += w_t[t] * phi[t, i]
-        gi = -(Z_g_sum[i] - exp_cur[i] * acc)
+        gi = -(Z_g_sum[i] - exp_cur[i] * acc[i])
         g[i] = gi
         diff = gi - c[i]
         g1 += gi * diff
@@ -235,8 +172,10 @@ def _rcgminu_mle_nb(
     bvec_f1 = np.empty(n)
     exp_cur = np.empty(n)
     exp_f1 = np.empty(n)
+    exp_trial = np.empty(n)
     s_cur = np.empty(T)
     s_f1 = np.empty(T)
+    s_trial = np.empty(T)
     w_t = np.empty(T)
 
     f = _mle_eval_with_exp_nb(bvec, phi, Z_g_sum, Z_t_clean, z_dot_phi_log, exp_cur, s_cur)
@@ -263,7 +202,7 @@ def _rcgminu_mle_nb(
                 convergence = 1
                 return par_saved, fmin, ifn, ig, convergence
 
-            par_saved[:] = bvec
+            par_saved, bvec = bvec, par_saved
             ig += 1
             if ig > maxit:
                 convergence = 1
@@ -286,6 +225,7 @@ def _rcgminu_mle_nb(
             if g3 == 0.0 or cycle >= cyclimit:
                 fdiff = np.nan
                 cycle = 0
+                bvec[:] = par_saved
                 break
 
             gradproj = _update_dir_nb(t_dir, g, g3)
@@ -293,23 +233,27 @@ def _rcgminu_mle_nb(
             steplength = oldstep * 1.5
             f = fmin
             changed = True
+            any_eval = False
             f1 = np.inf
 
             while f >= fmin and changed:
                 changed = _step_and_changed_nb(par_saved, t_dir, steplength, reltest, trial)
                 if changed:
+                    any_eval = True
                     bvec, trial = trial, bvec
                     f = _mle_eval_with_exp_nb(
-                        bvec, phi, Z_g_sum, Z_t_clean, z_dot_phi_log, exp_cur, s_cur
+                        bvec, phi, Z_g_sum, Z_t_clean, z_dot_phi_log, exp_trial, s_trial
                     )
+                    exp_cur, exp_trial = exp_trial, exp_cur
+                    s_cur, s_trial = s_trial, s_cur
                     ifn += 1
                     if math.isnan(f) or not math.isfinite(f):
                         f = fmax
                     if f < fmin:
                         f1 = f
-                        bvec_f1[:] = bvec
-                        exp_f1[:] = exp_cur
-                        s_f1[:] = s_cur
+                        bvec_f1, bvec = bvec, bvec_f1
+                        exp_f1, exp_cur = exp_cur, exp_f1
+                        s_f1, s_cur = s_cur, s_f1
                     else:
                         savestep = steplength
                         steplength *= stepredn
@@ -325,8 +269,10 @@ def _rcgminu_mle_nb(
                 if changed:
                     bvec, trial = trial, bvec
                     f = _mle_eval_with_exp_nb(
-                        bvec, phi, Z_g_sum, Z_t_clean, z_dot_phi_log, exp_cur, s_cur
+                        bvec, phi, Z_g_sum, Z_t_clean, z_dot_phi_log, exp_trial, s_trial
                     )
+                    exp_cur, exp_trial = exp_trial, exp_cur
+                    s_cur, s_trial = s_trial, s_cur
                     ifn += 1
 
                 if f < min(fmin, f1):
@@ -351,6 +297,8 @@ def _rcgminu_mle_nb(
                     keepgoing = False
                     break
             else:
+                if not any_eval:
+                    bvec[:] = par_saved
                 if cycle == 1:
                     break
 
@@ -387,22 +335,25 @@ def optimize_psi_one_gamma(
     _G = phi.shape[1]
     Z_tg = np.ascontiguousarray(Z_gt.T, dtype=np.float64)  # (T, G)
     Z_t = np.ascontiguousarray(Z_gt.sum(axis=0), dtype=np.float64)  # (T,)
-    ctrl = rcgminu_options(normalize_optimization_options(optimization_options))
+    normalized_options = normalize_optimization_options(optimization_options)
+    ctrl = rcgminu_options(normalized_options)
 
     if int(ctrl["trace"]) == 0:
         phi_c = np.ascontiguousarray(phi, dtype=np.float64)
         phi_log_c = np.ascontiguousarray(np.log(phi_c), dtype=np.float64)
-        opt_gamma, value, _ifn, _ig, _convergence = _rcgminu_mle_nb(
-            phi_c,
-            phi_log_c,
-            Z_tg,
-            Z_t,
-            int(ctrl["maxit"]),
-            float(ctrl["tol"]),
-            int(ctrl["maxNA"]),
-            _FLOAT64_EPS,
-            _FLOAT64_MAX,
-        )
+        n_jobs = max(1, int(normalized_options["n_jobs"]))
+        with threadpool_limits(limits=n_jobs, user_api="blas"):
+            opt_gamma, value, _ifn, _ig, _convergence = _rcgminu_mle_nb(
+                phi_c,
+                phi_log_c,
+                Z_tg,
+                Z_t,
+                int(ctrl["maxit"]),
+                float(ctrl["tol"]),
+                int(ctrl["maxNA"]),
+                _FLOAT64_EPS,
+                _FLOAT64_MAX,
+            )
     else:
         phi_T = phi.T  # (G, T)
         phi_log_T = np.log(phi).T  # (G, T)

@@ -4,6 +4,19 @@ All notable changes to `scprism` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-10
+
+### Changed
+
+- **Accelerated MAP/MLE reference updating and tumor-embedding M-steps (~2× faster):**
+  - Added a branchless LLVM `nnan nsz` select intrinsic (`_fast_max_f64`) so Pass 1 max-plus-dot reductions in MAP and MLE emit SIMD `vmaxpd` instead of falling back to scalar loops.
+  - Extracted shared SIMD and CG kernels into `src/scprism/optimization/_kernels.py`, replacing duplicated nested Horner `exp` blocks with an inlined degree-12 Estrin Cody–Waite `exp` helper (`_exp_nonpos_f64`) and named mathematical constants, and removed three unused legacy Numba helpers from `map_optim.py`.
+  - Replaced per-iteration buffer copies in `_rcgminu_map_nb` and `_rcgminu_mle_nb` with zero-copy pointer swaps.
+  - Replaced the strided `phi[t, i]` inner loops in `_mle_eval_with_exp_nb` and `_mle_grad_and_dots_nb` with BLAS `dgemv` (`phi @ exp_out`, `w_t @ phi`) bounded by `n_jobs` via `threadpoolctl`.
+  - Accelerated generic `rcgminu()` vector operations with fused Numba helpers (`_cg_dots_nb`, `_update_dir_nb`, `_step_and_changed_nb`) and zero-copy buffer swaps while preserving the arbitrary Python callable interface.
+  - On TCGA-GBM (`N=169, G=16,145`), cuts multi-threaded reference updates from ~40 ms to ~19–20 ms (bringing CUDA InstaPrism end-to-end deconvolution under 100 ms at 92 ms) and speeds up 20-cycle CUDA InstaPrism tumor-program embedding from 1.07 s to 0.65 s.
+- **Notebooks:** Updated the Colab tutorials under `notebooks/` to install `scprism` directly from PyPI.
+
 ## [0.1.0] - 2026-12-09
 
 Initial public release of `scprism`.
@@ -27,4 +40,5 @@ Initial public release of `scprism`.
 - **Validation & benchmarks:** Unit, workflow, Torch/Triton, and R BayesPrism / R InstaPrism equivalence suites (`tests/`), plus the portable benchmark suite under `benchmarks/paper/` (B1–B5 and companion R harness) and Colab tutorials under `notebooks/`.
 - **Packaging & licensing:** `hatchling` (PEP 639) build backend supporting Python 3.10–3.14, licensed under `GPL-3.0-or-later` (`LICENSE` and third-party attributions in `NOTICE`).
 
+[0.1.1]: https://github.com/adamyhe/scprism/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/adamyhe/scprism/releases/tag/v0.1.0
