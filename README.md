@@ -98,6 +98,7 @@ theta = get_fraction(result, which_theta="final")
 - [Public API and result objects](docs/api_reference.md) — inputs, option dicts, `Z` retention, result accessors, tumor embedding, and AnnData helpers
 - [Inference methods](docs/inference_methods.md) — BayesPrism Gibbs, Poisson Gibbs, InstaPrism, GPU/Triton support, and reproducibility
 - [Testing and benchmarking](docs/testing_and_benchmarking.md) — test suites, R equivalence fixtures, benchmarks, and Torch install troubleshooting
+- [Changelog](CHANGELOG.md) — release history and notable changes
 - [Contributing](CONTRIBUTING.md) — source setup, CI workflows, and development guidelines
 
 ## Citation

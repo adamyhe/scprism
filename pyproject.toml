@@ -53,6 +53,7 @@ dependencies = [
 Homepage = "https://github.com/adamyhe/scprism"
 Repository = "https://github.com/adamyhe/scprism"
 Documentation = "https://github.com/adamyhe/scprism/blob/main/docs/README.md"
+Changelog = "https://github.com/adamyhe/scprism/blob/main/CHANGELOG.md"
 Issues = "https://github.com/adamyhe/scprism/issues"
 
 [project.optional-dependencies]
@@ -79,6 +80,7 @@ packages = ["src/scprism"]
 
 [tool.hatch.build.targets.sdist]
 only-include = [
+    "CHANGELOG.md",
     "CITATION.cff",
     "LICENSE",
     "NOTICE",

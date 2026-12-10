@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to `scprism` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-09
+
+Initial public release of `scprism`.
+
+### Added
+
+- **Core BayesPrism workflow:** `new_prism()`, `run_prism()`, `update_theta()`, `get_fraction()`, `get_exp()`, `rebuild_cell_type_z()`, and preprocessing utilities (`cleanup_genes()`, `select_gene_type()`, `get_exp_stat()`, `select_marker()`), with vendored GENCODE v22 and human/mouse gene-group tables (`src/scprism/data/`) and optional custom gene-list/category overrides.
+- **Tumor-program embedding:** `learn_embedding()` and `learn_embedding_nmf()` implementing conditional-EM malignant gene-program learning with `scikit-learn` NMF initialization.
+- **BayesPrism Gibbs backends (`method="bayesprism"`):**
+  - `NumpyGibbsBackend` (`backend="numpy"`) with exact-multinomial (`allocation_sampler="exact"`) and independent-Poisson (`allocation_sampler="poisson"`) modes.
+  - `TorchGibbsBackend` (`backend="torch"`, `"torch_cpu"`, `"torch_cuda"`) with automatic fused Triton CUDA kernels (`triton_gibbs_z` + `triton_dirichlet_step`) on NVIDIA Volta+ (compute capability >= 7.0, `float32`, `compile=False`) for both exact-multinomial and Poisson allocation plus the Gamma/Dirichlet update, skipping `(N, G, K_state)` materialization when `keep_cell_state_z=False`.
+- **InstaPrism deterministic fixed-point backends (`method="instaprism"`):**
+  - `InstaPrismBackend` (`backend="numpy"`) using batched BLAS two-GEMM updates on dense shared references (with BLAS thread capping via `threadpoolctl`) and compacted Numba kernels for sparse CSR mixtures, tumor final passes, and on-demand `Z` reconstruction.
+  - `TorchInstaPrismBackend` (`backend="torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"`) with CUDA-graphed fixed-point blocks, exact first-iteration convergence stopping, factored two-GEMM sufficient statistics, factored Triton tumor passes (`triton_fused_z_tumor` for `N >= 500`), and Apple Silicon MPS support.
+- **Fast reference updating & sparse ingestion:**
+  - Multi-threaded Numba Dai–Yuan conjugate gradient (`rcgminu`) MAP/MLE reference optimization with branchless Cody–Waite SIMD `exp` and automatic `workqueue` threading-layer pinning when PyTorch is installed.
+  - Zero-copy single-pass Numba CSR collapse in `new_prism()` and sparse CSR Welch *t*-statistics via Welford/Chan updates in `get_exp_stat()`.
+- **Direct scverse / `AnnData` I/O:** `new_prism_from_adata()` and `scprism_to_adata()` using the `scprism_` metadata prefix without requiring `anndata` or `scanpy` as package dependencies.
+- **Validation & benchmarks:** Unit, workflow, Torch/Triton, and R BayesPrism / R InstaPrism equivalence suites (`tests/`), plus the portable benchmark suite under `benchmarks/paper/` (B1–B5 and companion R harness) and Colab tutorials under `notebooks/`.
+- **Packaging & licensing:** `hatchling` (PEP 639) build backend supporting Python 3.10–3.14, licensed under `GPL-3.0-or-later` (`LICENSE` and third-party attributions in `NOTICE`).
+
+[0.1.0]: https://github.com/adamyhe/scprism/releases/tag/v0.1.0

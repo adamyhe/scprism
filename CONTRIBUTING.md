@@ -79,13 +79,16 @@ Prefer the public `method` and `backend` API:
 
 - `method="bayesprism"`, `backend="numpy"` — reference Gibbs sampler.
 - `method="bayesprism"`, `backend="torch"` / `"torch_cpu"` / `"torch_cuda"` —
-  batched PyTorch Gibbs sampler (uses fused Triton exact-multinomial kernels by
-  default on NVIDIA Volta+ CUDA GPUs in `float32`).
+  batched PyTorch Gibbs sampler (uses fused Triton exact-multinomial and
+  Poisson allocation plus Gamma/Dirichlet kernels by default on NVIDIA Volta+
+  CUDA GPUs in `float32`).
 - `method="instaprism"`, `backend="numpy"` — deterministic InstaPrism fixed
-  point (batched BLAS two-GEMM on dense input, Numba CSR on sparse input).
+  point (batched BLAS two-GEMM on dense input, Numba CSR/tumor kernels on
+  sparse input and tumor final passes).
 - `method="instaprism"`, `backend="torch"` / `"torch_cpu"` / `"torch_cuda"` /
-  `"torch_mps"` — batched PyTorch InstaPrism fixed point (supports CUDA/ROCm
-  and Apple Silicon MPS).
+  `"torch_mps"` — batched PyTorch InstaPrism fixed point (CUDA-graphed fixed
+  point and factored Triton tumor passes for `N >= 500` on NVIDIA CUDA, plus
+  ROCm and Apple Silicon MPS).
 
 ## Development Notes
 

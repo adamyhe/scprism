@@ -14,4 +14,5 @@ The documentation is organized into three maintained references:
 - [GBM malignant-program embedding tutorial](../notebooks/gbm_embedding_colab.ipynb)
 
 Start with the project [README](../README.md) for installation and a minimal
-quickstart example.
+quickstart example, see [CHANGELOG.md](../CHANGELOG.md) for release history,
+and [CONTRIBUTING.md](../CONTRIBUTING.md) for contributor setup.

@@ -100,14 +100,16 @@ pass. Set `update_gibbs=False` to stop after initial inference.
 
 `keep_cell_state_z` controls whether the cell-state-resolution posterior `Z`
 (`posterior_initial_cell_state.Z`) is retained. It is off by default: that
-array is the largest object the pipeline produces — 1.6 GB for the 169-sample
-GBM reference at K=73 — and nothing inside the library reads it, since the
-reference update and final theta pass consume the cell-*type* Z. With it off
-the block is freed as soon as `merge_k` has consumed it, so it is not carried
-through the reference update, the final theta pass, or the returned result.
-Turn it on if you need `get_exp(..., state_or_type="state")`, which raises a
-message naming the flag otherwise. Cell-state *fractions*
-(`get_fraction(..., "state")`) come from theta and are always available.
+array is the largest object the pipeline produces — ~1.5 GB for the 169-sample
+GBM reference at `K=73` — and nothing inside the library reads it, since the
+reference update and final theta pass consume cell-*type* sufficient
+statistics. With it off, InstaPrism and fused Triton CUDA BayesPrism avoid
+materializing `(N, G, K_state)` altogether (while NumPy/eager paths free it as
+soon as `merge_k` finishes), so it is not carried through the reference update,
+the final theta pass, or the returned result. Turn it on if you need
+`get_exp(..., state_or_type="state")`, which raises a message naming the flag
+otherwise. Cell-state *fractions* (`get_fraction(..., "state")`) come from
+theta and are always available.
 
 `method` accepts `"bayesprism"` or `"instaprism"`. `backend` selects the
 implementation within that method family: `"numpy"` by default, `"torch"` for
@@ -180,8 +182,8 @@ inference_options = dict(
 
 - `"exact"` uses constrained multinomial allocations and is the reference
   BayesPrism-compatible behavior.
-- `"poisson"` uses independent Poisson allocations and is an experimental
-  stochastic approximation.
+- `"poisson"` is an explicit approximate allocation mode that draws independent
+  Poisson allocations inside Gibbs.
 
 InstaPrism instead accepts:
 
@@ -249,8 +251,8 @@ Use `optimizer="MAP"` for the regularized reference update or
 > **Note on `max_iter` vs. R BayesPrism:** `optimization_options["max_iter"]`
 > defaults to `500` (matching the R equivalence fixtures) rather than R
 > BayesPrism's `opt.control$maxit = 100000`. At `500` the conjugate-gradient
-> optimizer often stops before full convergence, which is 4–8× faster and shifts
-> final `theta` by at most ~`1.7e-4` on the 169-sample GBM benchmark. Pass
+> optimizer often stops before full convergence, which is ~4× faster and shifts
+> final `theta` by at most ~`2.2e-4` on the 169-sample GBM benchmark. Pass
 > `optimization_options={"max_iter": 100000}` to match R's default cap exactly.
 
 ## Result objects
@@ -301,6 +303,7 @@ scp_result.control_param["method_used"]
 scp_result.control_param["backend_requested"]
 scp_result.control_param["backend_used"]
 scp_result.control_param["backend_fallback"]
+scp_result.control_param["backend_uses_triton"]
 ```
 
 Store these values with analysis metadata, especially when requesting optional
@@ -334,11 +337,12 @@ These values are allocated counts, not normalized expression profiles.
 
 **Cell-type expression is reconstructed on demand, not stored.** For
 `instaprism`, the `(N, G, T)` posterior `Z` is a deterministic function of the
-theta its own pass returns, so `run_prism` keeps only the statistics the
-reference update reads and `get_exp` rebuilds the slice you ask for. That takes
-131 MB off the peak on the GBM reference and costs ~57 ms per call at that
-scale; values agree with a run that stored the block to 3.5e-16. Nothing about
-the call changes.
+theta its own pass returns, so `run_prism` keeps only the sufficient statistics
+the reference update reads (`Z_gt` and, in tumor mode, `Z_ng_mal`). Calling
+`get_exp` returns the cached `Z_ng_mal` directly for the malignant cell type
+and rebuilds non-malignant slices on demand. That cuts host memory by 131 MB on
+the GBM reference while agreeing with a stored block to `3.5e-16`; nothing
+about the call changes.
 
 Gibbs is unaffected — its `Z` is sampled rather than determined by theta, so it
 is stored as before.
@@ -394,9 +398,11 @@ get_exp_stat(
 )
 ```
 
-Compute BayesPrism-style marker statistics from a cell-by-gene reference.
-Returns one `DataFrame` per cell type with `pval_up_min` and `min_lfc` columns,
-ready for `select_marker()`.
+Compute BayesPrism-style marker statistics from a cell-by-gene reference
+(dense `ndarray` or `scipy.sparse` matrix; CSR inputs are processed directly
+over stored nonzeros via Welford/Chan updates without densifying the full
+matrix). Returns one `DataFrame` per cell type with `pval_up_min` and `min_lfc`
+columns, ready for `select_marker()`.
 
 ## Preprocessing
 
