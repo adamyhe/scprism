@@ -362,6 +362,158 @@ if _TRITON_AVAILABLE:
         return tl.where(use_knuth, k_small, tl.where(use_ptrs, k_large, 0.0))
 
     @triton.jit
+    def _gamma_f64(a, key, offs):
+        """Per-lane Marsaglia-Tsang Gamma(a, 1) in float64 for any ``a > 0``.
+
+        Uses a cancellation-free Taylor series for ``0.5*x^2 + d*(1 - v + log(v))``
+        when ``|c * x| < 0.05`` so acceptance stays exact up to ``a = 1e9``, and
+        handles ``0 < a < 1`` via ``Gamma(a + 1) * U^(1/a)`` in log-space without
+        the CUDA stall PyTorch's ``_standard_gamma`` exhibits at ``a = 1e-8``.
+        """
+        a = a.to(tl.float64)
+        small_a = (a > 0.0) & (a < 1.0)
+        aa = tl.where(small_a, a + 1.0, tl.where(a > 0.0, a, 1.0))
+        d = aa - (1.0 / 3.0)
+        c = 1.0 / tl.sqrt(9.0 * d)
+        out = tl.zeros_like(a)
+        active = a > 0.0
+        rnd = 0
+        while tl.max(active.to(tl.int32), axis=0) > 0:
+            u0, u1, u2, u3 = tl.rand4x(key + rnd, offs, n_rounds=_PHILOX_ROUNDS)
+            rnd += 1
+            r = tl.sqrt(-2.0 * libdevice.log((1.0 - u0).to(tl.float64)))
+            ang = 6.283185307179586 * u1.to(tl.float64)
+            x0 = r * libdevice.cos(ang)
+            x1 = r * libdevice.sin(ang)
+
+            y = c * x0
+            one_plus_y = 1.0 + y
+            valid = active & (one_plus_y > 0.0)
+            v = one_plus_y * one_plus_y * one_plus_y
+            u_acc = (1.0 - u2).to(tl.float64)
+            x2 = x0 * x0
+            quick = valid & (u_acc < 1.0 - 0.0331 * x2 * x2)
+            acc = quick
+            need_slow = valid & (~quick)
+            if tl.max(need_slow.to(tl.int32), axis=0) > 0:
+                y_s = tl.where(valid, y, 0.0)
+                v_s = tl.where(valid, v, 1.0)
+                small_y = tl.abs(y_s) < 0.05
+                y2 = y_s * y_s
+                poly = d * (y2 * y2) * (
+                    -0.75 + y_s * (0.6 + y_s * (-0.5 + y_s * (3.0 / 7.0 + y_s * (-0.375))))
+                )
+                rhs = tl.where(small_y, poly, 0.5 * x2 + d * (1.0 - v_s + libdevice.log(v_s)))
+                acc = acc | (need_slow & (libdevice.log(u_acc) < rhs))
+            out = tl.where(acc, d * v, out)
+            active = active & ~acc
+
+            if tl.max(active.to(tl.int32), axis=0) > 0:
+                y = c * x1
+                one_plus_y = 1.0 + y
+                valid = active & (one_plus_y > 0.0)
+                v = one_plus_y * one_plus_y * one_plus_y
+                u_acc = (1.0 - u3).to(tl.float64)
+                x2 = x1 * x1
+                quick = valid & (u_acc < 1.0 - 0.0331 * x2 * x2)
+                acc = quick
+                need_slow = valid & (~quick)
+                if tl.max(need_slow.to(tl.int32), axis=0) > 0:
+                    y_s = tl.where(valid, y, 0.0)
+                    v_s = tl.where(valid, v, 1.0)
+                    small_y = tl.abs(y_s) < 0.05
+                    y2 = y_s * y_s
+                    poly = d * (y2 * y2) * (
+                        -0.75 + y_s * (0.6 + y_s * (-0.5 + y_s * (3.0 / 7.0 + y_s * (-0.375))))
+                    )
+                    rhs = tl.where(small_y, poly, 0.5 * x2 + d * (1.0 - v_s + libdevice.log(v_s)))
+                    acc = acc | (need_slow & (libdevice.log(u_acc) < rhs))
+                out = tl.where(acc, d * v, out)
+                active = active & ~acc
+
+        if tl.max(small_a.to(tl.int32), axis=0) > 0:
+            # Separate Philox key well past the rejection rounds (< _KEY_STRIDE).
+            ub, _, _, _ = tl.rand4x(key + 65536, offs, n_rounds=_PHILOX_ROUNDS)
+            a_safe = tl.where(small_a, a, 1.0)
+            boost = libdevice.exp(libdevice.log((1.0 - ub).to(tl.float64)) / a_safe)
+            out = tl.where(small_a, out * boost, out)
+        return out
+
+    @triton.jit
+    def _dirichlet_step_kernel(
+        znk_ptr,
+        theta_ptr,
+        th_sum_ptr,
+        th2_sum_ptr,
+        order_ptr,
+        fixed_mask_ptr,
+        tau_ptr,
+        K,
+        K_free,
+        alpha,
+        seed,
+        RETAIN: tl.constexpr,
+        WRITE_ORDER: tl.constexpr,
+        CONDITIONAL: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fused Gibbs theta step: zero Z_nk, draw Dirichlet, retain moments, argsort."""
+        n = tl.program_id(0).to(tl.int64)
+        k = tl.arange(0, BLOCK_K)
+        km = k < K
+        off = n * K + k
+        z = tl.load(znk_ptr + off, mask=km, other=0.0).to(tl.float64)
+        tl.store(znk_ptr + off, 0.0, mask=km)
+
+        if CONDITIONAL:
+            is_fixed = tl.load(fixed_mask_ptr + k, mask=km, other=1).to(tl.int1)
+            is_free = km & (~is_fixed)
+            tau = tl.load(tau_ptr + n).to(tl.float64)
+            a = tl.where(is_free & (tau > 0.0), z + alpha, 0.0)
+            g = _gamma_f64(a, seed + n * _KEY_STRIDE_C, k)
+            g = tl.where(is_free, g, 0.0)
+            g_sum = tl.sum(g, axis=0)
+            th_free = tl.where(
+                tau > 0.0,
+                tl.where(g_sum > 0.0, tau * g / tl.maximum(g_sum, 1e-300), tau / K_free),
+                0.0,
+            )
+            th_old = tl.load(theta_ptr + off, mask=km, other=0.0).to(tl.float64)
+            th64 = tl.where(is_free, th_free, th_old)
+        else:
+            a = tl.where(km, z + alpha, 0.0)
+            g = _gamma_f64(a, seed + n * _KEY_STRIDE_C, k)
+            g = tl.where(km, g, 0.0)
+            g_sum = tl.sum(g, axis=0)
+            th64 = tl.where(
+                km, tl.where(g_sum > 0.0, g / tl.maximum(g_sum, 1e-300), 1.0 / K), 0.0
+            )
+
+        th32 = th64.to(tl.float32)
+        tl.store(theta_ptr + off, th32, mask=km)
+
+        if RETAIN:
+            th_ret = th32.to(tl.float64)
+            old_s = tl.load(th_sum_ptr + off, mask=km, other=0.0)
+            old_s2 = tl.load(th2_sum_ptr + off, mask=km, other=0.0)
+            tl.store(th_sum_ptr + off, old_s + th_ret, mask=km)
+            tl.store(th2_sum_ptr + off, old_s2 + th_ret * th_ret, mask=km)
+
+        if WRITE_ORDER:
+            # Stable descending argsort on non-negative float32 theta via bitcast.
+            th_pos = th32 + 0.0
+            bits = th_pos.to(tl.uint32, bitcast=True)
+            inv_bits = (~bits).to(tl.uint64)
+            sort_key = tl.where(
+                km,
+                (inv_bits << 32) | k.to(tl.uint64),
+                tl.full((BLOCK_K,), (1 << 64) - 1, dtype=tl.uint64),
+            )
+            sorted_key = tl.sort(sort_key, descending=False)
+            ord_k = (sorted_key & 0xFFFFFFFF).to(tl.int32)
+            tl.store(order_ptr + off, ord_k, mask=km)
+
+    @triton.jit
     def _gibbs_z_poisson_kernel(
         phi_ptr,
         psi_mal_ptr,
@@ -659,6 +811,50 @@ def triton_gibbs_z(
             BLOCK_G=_BLOCK_G,
             num_warps=_NUM_WARPS,
         )
+
+
+def triton_dirichlet_step(
+    Z_nk: "torch.Tensor",
+    theta: "torch.Tensor",
+    theta_sum: "torch.Tensor",
+    theta2_sum: "torch.Tensor",
+    alpha: float,
+    seed: int,
+    *,
+    retain: bool,
+    order: "torch.Tensor | None" = None,
+    fixed_mask: "torch.Tensor | None" = None,
+    tau: "torch.Tensor | None" = None,
+    k_free: int = 0,
+) -> None:
+    """One fused Dirichlet theta update: zeroes ``Z_nk``, draws ``theta``,
+    accumulates retained moments, and optionally writes stable descending ``order``.
+
+    Requires ``K <= 1024`` (single CTA per sample).
+    """
+    N, K = Z_nk.shape
+    block_k = max(16, triton.next_power_of_2(K))
+    num_warps = 1 if block_k <= 32 else (2 if block_k <= 128 else 4)
+    conditional = fixed_mask is not None
+    write_order = order is not None
+    _dirichlet_step_kernel[(N,)](
+        Z_nk,
+        theta,
+        theta_sum,
+        theta2_sum,
+        order if write_order else Z_nk,
+        fixed_mask if conditional else Z_nk,
+        tau if conditional else Z_nk,
+        K,
+        k_free if conditional else K,
+        float(alpha),
+        _wrap_int64(seed),
+        RETAIN=retain,
+        WRITE_ORDER=write_order,
+        CONDITIONAL=conditional,
+        BLOCK_K=block_k,
+        num_warps=num_warps,
+    )
 
 
 def _iteration_seeds(N: int, K: int):

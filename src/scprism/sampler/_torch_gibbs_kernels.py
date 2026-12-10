@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from ._torch_device import _broadcast_phi_T, _conditional_free_setup
 from ._torch_optional import _TORCH_AVAILABLE, torch
-from .triton_gibbs import _iteration_seeds, triton_gibbs_z
+from .triton_gibbs import _iteration_seeds, triton_dirichlet_step, triton_gibbs_z
 
 if _TORCH_AVAILABLE:
 
@@ -177,25 +177,49 @@ if _TORCH_AVAILABLE:
         # Draw high-mass categories first when K is large in exact multinomial
         # mode so remaining counts exhaust early across the K loop.
         use_sorted_k = (not use_poisson) and K > 8 and psi_mal32 is None and phi32.ndim == 2
+        use_triton_dirichlet = K <= 1024
+        order_buf = (
+            torch.arange(K, device=device, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(N, K)
+            .contiguous()
+            if (use_sorted_k and use_triton_dirichlet)
+            else None
+        )
+        fixed_mask_i8 = (
+            conditional[1].to(device=device, dtype=torch.int8).contiguous()
+            if (conditional is not None and use_triton_dirichlet)
+            else None
+        )
+        tau_1d = (
+            conditional[3].to(device=device, dtype=torch.float32).contiguous()
+            if (conditional is not None and use_triton_dirichlet)
+            else None
+        )
         theta_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
         theta2_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
         n_retained = 0
         seeds = _iteration_seeds(N, K)
+        dir_seeds = _iteration_seeds(N, 1) if use_triton_dirichlet else None
 
         for i in range(chain_length):
             retain = i >= burn_in and (i - burn_in) % thinning == 0
-            Z_nk.zero_()
+            if not use_triton_dirichlet:
+                Z_nk.zero_()
             if total_buf is not None:
                 if psi_mal32 is not None:
                     torch.matmul(theta[:, 1:], phi32, out=total_buf)
                     total_buf.addcmul_(psi_mal32, theta[:, 0:1])
                 else:
                     torch.matmul(theta, phi32, out=total_buf)
-            order = (
-                torch.argsort(theta, dim=1, descending=True, stable=True).to(torch.int32)
-                if use_sorted_k
-                else None
-            )
+            if use_sorted_k:
+                order = (
+                    order_buf
+                    if use_triton_dirichlet
+                    else torch.argsort(theta, dim=1, descending=True, stable=True).to(torch.int32)
+                )
+            else:
+                order = None
             triton_gibbs_z(
                 phi32,
                 theta,
@@ -210,27 +234,47 @@ if _TORCH_AVAILABLE:
                 order=order,
                 poisson=use_poisson,
             )
-            if conditional is None:
-                gammas = torch._standard_gamma(Z_nk.to(torch.float32).add_(alpha))
-                gamma_sum = gammas.sum(dim=1, keepdim=True)
-                pos = gamma_sum > 0
-                gammas.div_(gamma_sum.clamp_(min=1e-30))
-                theta.copy_(torch.where(pos, gammas, 1.0 / K))
-            elif tau_has_free:
-                assert free_sel is not None
-                gammas = torch._standard_gamma(Z_nk[:, free_sel].to(torch.float32).add_(alpha))
-                gamma_sum = gammas.sum(dim=1, keepdim=True)
-                pos = gamma_sum > 0
-                gammas.mul_(tau32).div_(gamma_sum.clamp_(min=1e-30))
-                theta[:, free_sel] = torch.where(pos, gammas, tau32 / K_free)
+            if use_triton_dirichlet:
+                assert dir_seeds is not None
+                triton_dirichlet_step(
+                    Z_nk,
+                    theta,
+                    theta_sum,
+                    theta2_sum,
+                    alpha,
+                    next(dir_seeds),
+                    retain=retain,
+                    order=order_buf if (use_sorted_k and i + 1 < chain_length) else None,
+                    fixed_mask=fixed_mask_i8,
+                    tau=tau_1d,
+                    k_free=K_free if conditional is not None else K,
+                )
+                if retain:
+                    n_retained += 1
             else:
-                assert free_sel is not None
-                theta[:, free_sel] = 0.0
-            if retain:
-                theta64 = theta.to(sum_dtype)
-                theta_sum += theta64
-                theta2_sum += theta64**2
-                n_retained += 1
+                if conditional is None:
+                    gammas = torch._standard_gamma(Z_nk.to(torch.float32).add_(alpha))
+                    gamma_sum = gammas.sum(dim=1, keepdim=True)
+                    pos = gamma_sum > 0
+                    gammas.div_(gamma_sum.clamp_(min=1e-30))
+                    theta.copy_(torch.where(pos, gammas, 1.0 / K))
+                elif tau_has_free:
+                    assert free_sel is not None
+                    gammas = torch._standard_gamma(
+                        Z_nk[:, free_sel].to(torch.float32).add_(alpha)
+                    )
+                    gamma_sum = gammas.sum(dim=1, keepdim=True)
+                    pos = gamma_sum > 0
+                    gammas.mul_(tau32).div_(gamma_sum.clamp_(min=1e-30))
+                    theta[:, free_sel] = torch.where(pos, gammas, tau32 / K_free)
+                else:
+                    assert free_sel is not None
+                    theta[:, free_sel] = 0.0
+                if retain:
+                    theta64 = theta.to(sum_dtype)
+                    theta_sum += theta64
+                    theta2_sum += theta64**2
+                    n_retained += 1
 
         if n_retained == 0:
             raise ValueError("Gibbs control retains no samples")

@@ -516,3 +516,89 @@ class TestKernelPoisson:
         chi2 = (((observed[keep] - expected[keep]) ** 2) / expected[keep]).sum()
         dof = int(keep.sum()) - 1
         assert chi2 < dof + 6 * math.sqrt(2 * dof) + 10
+
+
+@triton_cuda_only
+class TestKernelDirichletStep:
+    """Checks for the fused Triton Gamma/Dirichlet/retain/argsort step."""
+
+    def test_dirichlet_moments_and_argsort(self):
+        N = 200_000
+        alpha_vec = np.array([0.2, 1.5, 10.0, 50.0], dtype=np.float64)
+        K = alpha_vec.shape[0]
+        Z_nk = torch.tensor(np.broadcast_to(alpha_vec, (N, K)).copy(), device="cuda")
+        theta = torch.zeros((N, K), device="cuda", dtype=torch.float32)
+        th_sum = torch.zeros((N, K), device="cuda", dtype=torch.float64)
+        th2_sum = torch.zeros((N, K), device="cuda", dtype=torch.float64)
+        order = torch.empty((N, K), device="cuda", dtype=torch.int32)
+
+        triton_gibbs.triton_dirichlet_step(
+            Z_nk, theta, th_sum, th2_sum, 0.0, seed=12345, retain=True, order=order
+        )
+        torch.cuda.synchronize()
+
+        assert torch.equal(Z_nk, torch.zeros_like(Z_nk))
+        assert torch.equal(th_sum, theta.to(torch.float64))
+        assert torch.equal(th2_sum, theta.to(torch.float64) ** 2)
+        expected_ord = torch.argsort(theta, dim=1, descending=True, stable=True).to(torch.int32)
+        assert torch.equal(order, expected_ord)
+
+        th_np = theta.cpu().numpy().astype(np.float64)
+        np.testing.assert_allclose(th_np.sum(axis=1), 1.0, atol=1e-5)
+        a0 = alpha_vec.sum()
+        exp_mean = alpha_vec / a0
+        exp_var = exp_mean * (1.0 - exp_mean) / (a0 + 1.0)
+        se_mean = np.sqrt(exp_var / N)
+        assert np.all(np.abs(th_np.mean(axis=0) - exp_mean) < 5.0 * se_mean)
+        assert np.all(np.abs(th_np.var(axis=0) - exp_var) < 0.02 * exp_var + 1e-5)
+
+    def test_dirichlet_tiny_alpha_and_conditional(self):
+        N, K = 64, 10
+        Z_nk = torch.zeros((N, K), device="cuda", dtype=torch.float64)
+        Z_nk[:, :3] = 500.0
+        # Row 0 has zero counts everywhere -> tests gamma_sum==0 uniform fallback.
+        Z_nk[0, :] = 0.0
+        theta = torch.full((N, K), 1.0 / K, device="cuda", dtype=torch.float32)
+        th_sum = torch.zeros((N, K), device="cuda", dtype=torch.float64)
+        th2_sum = torch.zeros((N, K), device="cuda", dtype=torch.float64)
+        order = torch.empty((N, K), device="cuda", dtype=torch.int32)
+
+        triton_gibbs.triton_dirichlet_step(
+            Z_nk, theta, th_sum, th2_sum, 1e-8, seed=99, retain=False, order=order
+        )
+        torch.cuda.synchronize()
+        assert torch.all(torch.isfinite(theta))
+        np.testing.assert_allclose(theta.sum(dim=1).cpu().numpy(), 1.0, atol=1e-5)
+        assert torch.equal(
+            order, torch.argsort(theta, dim=1, descending=True, stable=True).to(torch.int32)
+        )
+
+        # Conditional step: fixed columns untouched, free columns sum to tau (0 when tau==0).
+        fixed_mask = torch.tensor(
+            [False, False, False, False, True, True, True, True, True, True],
+            device="cuda",
+            dtype=torch.int8,
+        )
+        theta_fixed = torch.zeros((N, K), device="cuda", dtype=torch.float32)
+        theta_fixed[:, 4:] = 0.1  # fixed mass = 0.6 -> tau = 0.4
+        theta_fixed[0, 4:] = 1.0 / 6.0  # fixed mass = 1.0 -> tau = 0.0
+        tau = torch.full((N,), 0.4, device="cuda", dtype=torch.float32)
+        tau[0] = 0.0
+        Z_nk2 = torch.full((N, K), 200.0, device="cuda", dtype=torch.float64)
+        theta2 = theta_fixed.clone()
+        triton_gibbs.triton_dirichlet_step(
+            Z_nk2,
+            theta2,
+            th_sum,
+            th2_sum,
+            1e-8,
+            seed=101,
+            retain=True,
+            fixed_mask=fixed_mask,
+            tau=tau,
+            k_free=4,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(theta2[:, 4:], theta_fixed[:, 4:])
+        assert torch.equal(theta2[0, :4], torch.zeros(4, device="cuda", dtype=torch.float32))
+        np.testing.assert_allclose(theta2[1:, :4].sum(dim=1).cpu().numpy(), 0.4, atol=1e-5)
