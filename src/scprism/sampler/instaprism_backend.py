@@ -118,12 +118,15 @@ def _instaprism_theta_nb(
                 denom += phi_gk[g, k] * theta[k]
             if denom <= 0.0:
                 continue
+            scale = x_g / denom
             for k in range(K):
-                eta[k] += x_g * phi_gk[g, k] * theta[k] / denom
+                eta[k] += scale * phi_gk[g, k]
 
         eta_sum = 0.0
         for k in range(K):
-            eta_sum += eta[k]
+            ek = eta[k] * theta[k]
+            eta[k] = ek
+            eta_sum += ek
         if eta_sum <= 0.0:
             eta_sum = 1e-300
         for k in range(K):
@@ -182,12 +185,15 @@ def _instaprism_theta_csr_nb(
                 denom += phi_gk[g, k] * theta[k]
             if denom <= 0.0:
                 continue
+            scale = x_g / denom
             for k in range(K):
-                eta[k] += x_g * phi_gk[g, k] * theta[k] / denom
+                eta[k] += scale * phi_gk[g, k]
 
         eta_sum = 0.0
         for k in range(K):
-            eta_sum += eta[k]
+            ek = eta[k] * theta[k]
+            eta[k] = ek
+            eta_sum += ek
         if eta_sum <= 0.0:
             eta_sum = 1e-300
         for k in range(K):
@@ -253,7 +259,7 @@ def _instaprism_batch_theta_nb(
 def _instaprism_batch_theta_tumor_nb(
     X: np.ndarray,
     psi_mal: np.ndarray,
-    psi_env: np.ndarray,
+    psi_env_gk: np.ndarray,
     env_max_g: np.ndarray,
     env_min_positive: float,
     max_iter: int,
@@ -262,57 +268,42 @@ def _instaprism_batch_theta_tumor_nb(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Tumor-mode theta-only fixed point, threaded over samples.
 
-    Tumor mode's reference is per sample -- ``[psi_mal[n]; psi_env]`` -- so
-    this cannot share one ``phi_gk`` across the batch the way
-    ``_instaprism_batch_theta_nb`` does. It rebuilds the ``(G, K)`` reference
-    per sample inside the loop instead, which is the same work the per-sample
-    path did, minus the process dispatch.
-
-    Two things have to be reproduced exactly for this to match the per-sample
-    path bitwise.
-
-    *The offset is per sample.* ``_phi_with_offset`` adds the smallest positive
-    value in ``phi``, and ``psi_mal[n]`` varies, so each sample gets its own
-    offset. ``env_min_positive`` is the shared part (``+inf`` when ``psi_env``
-    has no positive entry), narrowed here by a pass over ``psi_mal[n]``.
-    Masking cannot change it: the per-sample gene mask only drops columns that
-    are zero across the whole stacked reference, and those contain no positive
-    values.
-
-    *Excluded genes need their counts zeroed, not their columns dropped.* The
-    per-sample path drops genes whose stacked reference is all-zero, which
-    gives a different gene count per sample and so defeats batching. Keeping
-    the full gene axis is not equivalent on its own -- the offset makes every
-    entry of those columns positive, so ``denom`` is positive and the gene
-    would contribute ``x_g * theta[k] / sum(theta)`` to every ``eta[k]``.
-    Zeroing the count instead hits the fixed point's ``if x_g == 0.0:
-    continue`` guard, which is exactly equivalent to the gene not being there.
-    (``_instaprism_theta_nb`` also reads ``X_n`` for an initial ``eta``, but
-    that value is dead: every iteration zeroes ``eta`` before accumulating.)
+    Compacts only active nonzero genes (``X[n, g] > 0`` and nonzero reference)
+    into a contiguous per-sample ``(cnt, K)`` reference using a contiguous
+    ``(G, K_env)`` ``psi_env_gk`` view. Bitwise identical to scanning all ``G``
+    genes while skipping zero-count genes across all ``max_iter`` iterations
+    and keeping the inner loop cache-resident per core.
     """
     N, G = X.shape
-    K = psi_env.shape[0] + 1
+    K_env = psi_env_gk.shape[1]
+    K = K_env + 1
     theta_NK = np.empty((N, K))
     theta_cv_NK = np.empty((N, K))
     for n in prange(N):
         offset = env_min_positive
+        cnt = 0
         for g in range(G):
             v = psi_mal[n, g]
             if v > 0.0 and v < offset:
                 offset = v
+            if X[n, g] > 0.0 and (v > 0.0 or env_max_g[g] > 0.0):
+                cnt += 1
         if not np.isfinite(offset):
             offset = 1e-300
-        # np.empty, never np.zeros: allocating a large array inside a
-        # parallel region is what Tier 6 measured at ~30x the fill cost.
-        phi_gk = np.empty((G, K))
-        X_n = np.empty(G)
+        phi_gk = np.empty((cnt, K))
+        X_nz = np.empty(cnt)
+        pos = 0
         for g in range(G):
-            mal_g = psi_mal[n, g]
-            X_n[g] = X[n, g] if (mal_g > 0.0 or env_max_g[g] > 0.0) else 0.0
-            phi_gk[g, 0] = mal_g + offset
-            for k in range(1, K):
-                phi_gk[g, k] = psi_env[k - 1, g] + offset
-        theta_NK[n, :] = _instaprism_theta_nb(X_n, phi_gk, max_iter, tol, alpha)
+            xg = X[n, g]
+            if xg > 0.0:
+                mal_g = psi_mal[n, g]
+                if mal_g > 0.0 or env_max_g[g] > 0.0:
+                    X_nz[pos] = xg
+                    phi_gk[pos, 0] = mal_g + offset
+                    for j in range(K_env):
+                        phi_gk[pos, j + 1] = psi_env_gk[g, j] + offset
+                    pos += 1
+        theta_NK[n, :] = _instaprism_theta_nb(X_nz, phi_gk, max_iter, tol, alpha)
         theta_cv_NK[n, :] = np.nan
     return theta_NK, theta_cv_NK
 
@@ -540,13 +531,14 @@ class InstaPrismBackend:
         X = np.asarray(mixture, dtype=np.float64)
         psi_mal = np.asarray(psi_mal, dtype=np.float64)
         psi_env = np.asarray(psi_env, dtype=np.float64)
+        psi_env_gk = np.ascontiguousarray(psi_env.T)
         env_positive = psi_env[psi_env > 0.0]
         set_numba_threads(min(n_jobs, X.shape[0]))
         numba.set_parallel_chunksize(1)
         return _instaprism_batch_theta_tumor_nb(
             X,
             psi_mal,
-            psi_env,
+            psi_env_gk,
             psi_env.max(axis=0) if psi_env.shape[0] else np.zeros(X.shape[1]),
             float(env_positive.min()) if env_positive.size else np.inf,
             int(options["max_iter"]),

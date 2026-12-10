@@ -12,6 +12,7 @@ reduced ``Z_gt`` statistics the M-step actually reads.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from typing import Any
 
 import numpy as np
 
@@ -57,7 +58,7 @@ if _TORCH_AVAILABLE:
         # paths use ``_mask_zero_mass_genes`` instead. See ``_zero_mass_genes``
         # for why a bare clamp is not enough on float32.
         scale = torch.where(
-            denom > 0, X / denom.clamp(min=_denom_floor(X.dtype)), torch.zeros_like(X)
+            denom > 0, X / denom.clamp(min=_denom_floor(X.dtype)), 0.0
         )
         # Broadcasts for both phi_T shapes: (G, K) aligns against the trailing
         # two dims of (N, 1, K), and (N, G, K) is already per-sample.
@@ -137,7 +138,10 @@ if _TORCH_AVAILABLE:
             # Genes with no reference mass give denom == 0; see _zero_mass_genes
             # for why clamping alone does not reproduce the Numba kernel's 0
             # there on float32.
-            scale = torch.where(denom > 0, X_t / denom.clamp(min=floor), torch.zeros_like(X_t))
+            zero_denom = denom <= 0
+            denom.clamp_(min=floor)
+            scale = torch.div(X_t, denom, out=denom)
+            scale.masked_fill_(zero_denom, 0.0)
             Z_t.mul_(scale)
             yield start, end, Z_t
 
@@ -175,6 +179,9 @@ if _TORCH_AVAILABLE:
         dtype: "torch.dtype",
         mal_idx: int = -1,
         chunk_size: "int | None" = None,
+        *,
+        X_t_cached: "torch.Tensor | None" = None,
+        stage_fn: "Any | None" = None,
     ) -> "tuple[np.ndarray, np.ndarray | None]":
         """``_allocation.expected_z_stats`` on the device, in factored two-GEMM form.
 
@@ -188,8 +195,12 @@ if _TORCH_AVAILABLE:
         n_types = int(type_start.shape[0]) - 1
         order = np.asarray(state_order, dtype=np.int64)
         starts = np.asarray(type_start, dtype=np.int64)
-        phi_gk_t = torch.as_tensor(np.ascontiguousarray(phi_gk), dtype=dtype, device=device)
+        to_dev = stage_fn if stage_fn is not None else (
+            lambda arr: torch.as_tensor(np.ascontiguousarray(arr), dtype=dtype, device=device)
+        )
+        phi_gk_t = to_dev(phi_gk)
         phi_kg = phi_gk_t.t().contiguous()  # (K, G)
+        del phi_gk_t
         K = int(phi_kg.shape[0])
         type_idx = [
             torch.as_tensor(order[starts[t] : starts[t + 1]], dtype=torch.long, device=device)
@@ -200,7 +211,7 @@ if _TORCH_AVAILABLE:
 
         floor = _denom_floor(dtype)
         itemsize = torch.finfo(dtype).bits // 8
-        bytes_per_sample = float(G * (4 if mal_idx >= 0 else 3)) * itemsize
+        bytes_per_sample = float(G * (3 if mal_idx >= 0 else 2)) * itemsize
         if chunk_size is None:
             chunk_size = _auto_chunk_size(device, N, bytes_per_sample)
 
@@ -209,17 +220,31 @@ if _TORCH_AVAILABLE:
         acc_dtype = dtype if device.type == "mps" else torch.float64
         W_gk = torch.zeros((G, K), dtype=acc_dtype, device=device)
         Z_ng_mal = np.empty((N, G), dtype=np.float64) if mal_idx >= 0 else None
+        use_cached_X = (
+            X_t_cached is not None
+            and X_t_cached.shape == (N, G)
+            and X_t_cached.device == device
+            and X_t_cached.dtype == dtype
+        )
 
         for start, end in _chunk_bounds(N, chunk_size):
-            X_t = torch.as_tensor(dense_rows(X, start, end), dtype=dtype, device=device)
+            X_t = X_t_cached[start:end] if use_cached_X else to_dev(dense_rows(X, start, end))
             theta_t = torch.as_tensor(theta_NK[start:end], dtype=dtype, device=device)
             denom = torch.matmul(theta_t, phi_kg)  # (n, G)
-            scale = torch.where(denom > 0, X_t / denom.clamp(min=floor), torch.zeros_like(X_t))
+            zero_denom = denom <= 0
+            denom.clamp_(min=floor)
+            scale = torch.div(X_t, denom, out=denom)
+            scale.masked_fill_(zero_denom, 0.0)
+            del zero_denom
+            if not use_cached_X:
+                del X_t
             W_gk.add_(torch.matmul(scale.t(), theta_t))
             if Z_ng_mal is not None and mal_states is not None and phi_mal_kg is not None:
                 mal_num = torch.matmul(theta_t[:, mal_states], phi_mal_kg)
                 mal_num.mul_(scale)
                 Z_ng_mal[start:end] = mal_num.cpu().numpy()
+                del mal_num
+            del scale
 
         W_gk_cpu = W_gk.cpu().numpy().astype(np.float64, copy=False)
         Z_gk = W_gk_cpu * np.asarray(phi_gk, dtype=np.float64)

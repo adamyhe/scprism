@@ -191,3 +191,4 @@ notebooks/data/
 
 # Local equivalence-run logs and telemetry
 .equivrun/
+benchmarks/paper/results/

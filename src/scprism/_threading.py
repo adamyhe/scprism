@@ -19,6 +19,7 @@ is worth taking only when Torch is actually in the process -- which is what
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 import warnings
 
@@ -69,7 +70,10 @@ def pin_threading_layer() -> str:
             )
         return current
 
-    if "torch" in sys.modules and numba.config.THREADING_LAYER in _OVERRIDABLE:
+    if (
+        ("torch" in sys.modules or importlib.util.find_spec("torch") is not None)
+        and numba.config.THREADING_LAYER in _OVERRIDABLE
+    ):
         numba.config.THREADING_LAYER = "workqueue"
 
     try:

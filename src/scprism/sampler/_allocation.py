@@ -38,16 +38,25 @@ def _expected_z_into_nb(
     previously inherited from ``np.zeros``.
     """
     G, K = phi_gk.shape
+    pt = np.empty(K)
     for g in range(G):
+        x_g = X_n[g]
+        if x_g == 0.0:
+            for k in range(K):
+                out[g, k] = 0.0
+            continue
         denom = 0.0
         for k in range(K):
-            denom += phi_gk[g, k] * theta[k]
+            v = phi_gk[g, k] * theta[k]
+            pt[k] = v
+            denom += v
         if denom <= 0.0:
             for k in range(K):
                 out[g, k] = 0.0
             continue
+        scale = x_g / denom
         for k in range(K):
-            out[g, k] = X_n[g] * phi_gk[g, k] * theta[k] / denom
+            out[g, k] = scale * pt[k]
 
 
 @numba.njit(cache=True)
@@ -65,26 +74,76 @@ def _expected_z_merged_into_nb(
     type's components are accumulated in ``map[cell_type]`` order -- the same
     order the host-side ``_merge_z_nb`` uses.
 
-    Sums ``phi * theta`` within a type and scales once, where building then
-    merging scaled each component and summed afterwards. Same arithmetic up to
-    rounding; measured 4.1e-16 relative against that two-step path.
+    Caches each gene's ``phi_gk[g, k] * theta[k]`` in an L1-resident ``(K,)``
+    scratch vector so ``phi_gk`` is read once per gene instead of twice,
+    keeping the exact same ``denom`` and per-type accumulation order (bitwise
+    identical to the two-read version).
     """
     G, K = phi_gk.shape
     n_types = type_start.shape[0] - 1
+    pt = np.empty(K)
     for g in range(G):
+        x_g = X_n[g]
+        if x_g == 0.0:
+            for t in range(n_types):
+                out[g, t] = 0.0
+            continue
         denom = 0.0
         for k in range(K):
-            denom += phi_gk[g, k] * theta[k]
+            v = phi_gk[g, k] * theta[k]
+            pt[k] = v
+            denom += v
         if denom <= 0.0:
             for t in range(n_types):
                 out[g, t] = 0.0
             continue
-        scale = X_n[g] / denom
+        scale = x_g / denom
         for t in range(n_types):
             acc = 0.0
             for p in range(type_start[t], type_start[t + 1]):
-                acc += phi_gk[g, state_order[p]] * theta[state_order[p]]
+                acc += pt[state_order[p]]
             out[g, t] = scale * acc
+
+
+@numba.njit(cache=True)
+def _expected_z_stats_sample_nb(
+    X_n: np.ndarray,
+    phi_gk: np.ndarray,
+    theta: np.ndarray,
+    state_order: np.ndarray,
+    type_start: np.ndarray,
+    mal_idx: int,
+    Z_gt_acc: np.ndarray,
+    Z_ng_mal_n: np.ndarray,
+    pt: np.ndarray,
+) -> None:
+    """Accumulate one sample's cell-type Z stats directly with no (G, T) buffer."""
+    G, K = phi_gk.shape
+    n_types = type_start.shape[0] - 1
+    for g in range(G):
+        x_g = X_n[g]
+        if x_g == 0.0:
+            if mal_idx >= 0:
+                Z_ng_mal_n[g] = 0.0
+            continue
+        denom = 0.0
+        for k in range(K):
+            v = phi_gk[g, k] * theta[k]
+            pt[k] = v
+            denom += v
+        if denom <= 0.0:
+            if mal_idx >= 0:
+                Z_ng_mal_n[g] = 0.0
+            continue
+        scale = x_g / denom
+        for t in range(n_types):
+            acc = 0.0
+            for p in range(type_start[t], type_start[t + 1]):
+                acc += pt[state_order[p]]
+            val = scale * acc
+            Z_gt_acc[g, t] += val
+            if t == mal_idx:
+                Z_ng_mal_n[g] = val
 
 
 def _parallel_is_safe() -> bool:
@@ -199,15 +258,16 @@ def _expected_z_stats_batch_serial_nb(
 ) -> np.ndarray:
     """Serial twin of ``_expected_z_stats_batch_nb`` -- see ``_parallel_is_safe``."""
     N, G = X.shape
+    K = phi_gk.shape[1]
     n_types = type_start.shape[0] - 1
     Z_gt = np.zeros((G, n_types))
-    buf = np.empty((G, n_types))
+    pt = np.empty(K)
+    empty_row = np.empty(0)
     for n in range(N):
-        _expected_z_merged_into_nb(X[n], phi_gk, theta_NK[n], state_order, type_start, buf)
-        Z_gt += buf
-        if mal_idx >= 0:
-            for g in range(G):
-                Z_ng_mal[n, g] = buf[g, mal_idx]
+        mal_row = Z_ng_mal[n] if mal_idx >= 0 else empty_row
+        _expected_z_stats_sample_nb(
+            X[n], phi_gk, theta_NK[n], state_order, type_start, mal_idx, Z_gt, mal_row, pt
+        )
     return Z_gt
 
 
@@ -225,9 +285,6 @@ def _expected_z_stats_batch_nb(
     n_types = type_start.shape[0] - 1
     Z_gt = np.zeros((G, n_types))
     for n in prange(N):
-        # np.empty, never np.zeros: allocating a large array inside a parallel
-        # region is the ~30x pitfall Tier 6 measured. Every element is written
-        # by _expected_z_merged_into_nb before it is read.
         buf = np.empty((G, n_types))
         _expected_z_merged_into_nb(X[n], phi_gk, theta_NK[n], state_order, type_start, buf)
         Z_gt += buf

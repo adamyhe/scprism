@@ -10,7 +10,12 @@ from typing import Literal
 import numpy as np
 import scipy.sparse
 
-from .preprocessing import collapse, filter_bulk_outlier, norm_to_one, validate_input
+from .preprocessing import (
+    _bulk_outlier_keep_mask,
+    collapse,
+    norm_to_one,
+    validate_input,
+)
 from .types import Prism, RefPhi
 
 _GENE_GROUPS = frozenset(["other_Rb", "chrM", "chrX", "chrY", "Rb", "Mrp", "act", "hb", "MALAT1"])
@@ -42,6 +47,16 @@ def _load_gencode() -> np.ndarray:
     rows = [line.split("\t") for line in text.splitlines() if line.strip()]
     # cols: chr, start, end, ensembl_versioned, symbol, strand, type_detail, ensembl, broad_category
     return np.array(rows, dtype=object)
+
+
+@lru_cache(maxsize=2)
+def _gencode_lookup(is_ensembl: bool) -> dict[str, str]:
+    """Cached gene-identifier -> broad category map from vendored GENCODE v22."""
+    table = _load_gencode()
+    # columns: 0=chr,1=start,2=end,3=ensembl_versioned,4=symbol,5=strand,
+    #          6=type_detail,7=ensembl,8=broad_category
+    id_col = 7 if is_ensembl else 4
+    return {row[id_col]: row[8] for row in table if len(row) > 8}
 
 
 def _is_ensembl(genes: np.ndarray) -> bool:
@@ -145,33 +160,39 @@ def cleanup_genes(
     else:
         gene_arr_lookup = gene_arr
 
-    # build exclusion mask
-    exclude = np.zeros(len(gene_names), dtype=bool)
+    # build exclusion mask via a single union set lookup
+    excluded_genes: set[str] = set()
     if custom_genelist is not None:
         for grp in gene_group:
-            grp_genes = {_strip_version(str(g)).upper() for g in custom_genelist[grp]}
-            exclude |= np.isin(gene_arr_lookup, list(grp_genes))
+            excluded_genes.update(_strip_version(str(g)).upper() for g in custom_genelist[grp])
     else:
         table = _load_genelist(species)
         group_col, id_col = (0, 1) if is_ensembl else (0, 2)
-        for grp in gene_group:
-            grp_genes = set(table[table[:, group_col] == grp, id_col].tolist())
-            grp_genes = {g.upper() for g in grp_genes}
-            exclude |= np.isin(gene_arr_lookup, list(grp_genes))
+        grp_set = set(gene_group)
+        for row in table:
+            if row[group_col] in grp_set:
+                excluded_genes.add(str(row[id_col]).upper())
 
+    exclude = np.fromiter(
+        (g in excluded_genes for g in gene_arr_lookup),
+        dtype=bool,
+        count=len(gene_names),
+    )
     print(f"Genes excluded by group filters: {int(exclude.sum())}")
 
     kept = ~exclude
-    filtered = input[:, kept]
-    filtered_names = [g for g, k in zip(gene_names, kept) if k]
-
     if exp_cells > 0:
-        low_exp = (filtered > 0).sum(axis=0) < exp_cells
+        if scipy.sparse.issparse(input):
+            nnz_per_col = np.asarray((input > 0).sum(axis=0)).ravel()
+        else:
+            nnz_per_col = (input > 0).sum(axis=0)
+        low_exp = kept & (nnz_per_col < exp_cells)
         print(f"Genes excluded for low expression (< {exp_cells} cells): {int(low_exp.sum())}")
-        filtered = filtered[:, ~low_exp]
-        filtered_names = [g for g, k in zip(filtered_names, ~low_exp) if k]
+        kept = kept & ~low_exp
 
-    return filtered, tuple(filtered_names)
+    filtered = input[:, kept]
+    filtered_names = tuple(g for g, k in zip(gene_names, kept) if k)
+    return filtered, filtered_names
 
 
 def select_gene_type(
@@ -220,13 +241,14 @@ def select_gene_type(
             _strip_version(str(k)): v for k, v in custom_gene_categories.items()
         }
     else:
-        table = _load_gencode()
-        # columns: 0=chr,1=start,2=end,3=ensembl_versioned,4=symbol,5=strand,
-        #          6=type_detail,7=ensembl,8=broad_category
-        id_col = 7 if is_ensembl else 4
-        gene_to_cat = {row[id_col]: row[8] for row in table if len(row) > 8}
+        gene_to_cat = _gencode_lookup(is_ensembl)
 
-    selected = np.array([gene_to_cat.get(g, "") in gene_type for g in lookup_arr], dtype=bool)
+    target_types = set(gene_type)
+    selected = np.fromiter(
+        (gene_to_cat.get(g, "") in target_types for g in lookup_arr),
+        dtype=bool,
+        count=len(gene_names),
+    )
     print(f"Genes retained: {int(selected.sum())} / {len(gene_names)}")
     kept_names = tuple(g for g, k in zip(gene_names, selected) if k)
     return input[:, selected], kept_names
@@ -319,10 +341,14 @@ def new_prism(
     -------
     Prism object ready for run_prism.
     """
-    # Keep both sparse when supplied sparse: ``collapse`` aggregates sparse
-    # references directly without materializing a dense (M, G) cell matrix, and
-    # the mixture stays CSR for ST-scale slides.
-    reference = _float64_keep_sparse(reference)
+    # Keep sparse inputs sparse. Leave sparse reference in its native numeric
+    # dtype (e.g. float32/int32) so ``collapse`` accumulates directly into
+    # float64 (K, G) without duplicating a large scRNA-seq CSR data buffer.
+    if scipy.sparse.issparse(reference):
+        if not scipy.sparse.isspmatrix_csr(reference):
+            reference = scipy.sparse.csr_matrix(reference)
+    else:
+        reference = np.asarray(reference)
     mixture = _float64_keep_sparse(mixture)
 
     # default state labels
@@ -362,14 +388,21 @@ def new_prism(
     validate_input(reference, "reference")
     validate_input(mixture, "mixture")
 
-    # filter bulk outliers
-    mixture, mixture_gene_names_t = filter_bulk_outlier(
-        mixture, tuple(mixture_gene_names), outlier_cut, outlier_fraction
-    )
+    # Compute bulk outlier mask without copying mixture yet; combine with gene
+    # intersection below so mixture is column-sliced once.
+    mix_keep = _bulk_outlier_keep_mask(mixture, outlier_cut, outlier_fraction)
+    mix_keep_idx = np.flatnonzero(mix_keep)
+    mixture_gene_names_t = tuple(mixture_gene_names[i] for i in mix_keep_idx)
+
+    # Collapse reference M -> K_states BEFORE gene slicing so large scRNA-seq
+    # atlases never pay a full (M, G) column-slice copy. Exact because all
+    # cell_state_labels are non-None strings and reference >= 0 (validated above).
+    print("Collapsing reference by cell state and cell type...")
+    ref_cs_all, cs_names = collapse(reference, cell_state_labels)
 
     # remove all-zero genes from reference
     ref_gene_names_arr = np.array(list(ref_gene_names), dtype=object)
-    nonzero_genes = np.asarray(reference.sum(axis=0)).ravel() > 0
+    nonzero_genes = ref_cs_all.sum(axis=0) > 0
     ref_gene_names_arr = ref_gene_names_arr[nonzero_genes]
     nonzero_ref_idx = np.flatnonzero(nonzero_genes)
 
@@ -387,20 +420,17 @@ def new_prism(
         )
     print(f"Aligning reference and mixture on {len(shared)} shared genes...")
 
-    # Single column slice on reference (composed with nonzero_genes) and mixture.
     ref_gene_to_idx = {g: int(nonzero_ref_idx[i]) for i, g in enumerate(ref_gene_names_arr)}
-    mix_gene_to_idx = {g: i for i, g in enumerate(mixture_gene_names_t)}
+    mix_gene_to_idx = {g: int(mix_keep_idx[i]) for i, g in enumerate(mixture_gene_names_t)}
     ref_cols = [ref_gene_to_idx[g] for g in shared]
     mix_cols = [mix_gene_to_idx[g] for g in shared]
 
-    reference = reference[:, ref_cols]
+    ref_cs = np.ascontiguousarray(ref_cs_all[:, ref_cols])
     mixture = mixture[:, mix_cols]
     gene_names_shared = tuple(shared)
 
-    # collapse to cell states once, then derive cell types by summing states
+    # Derive cell types by summing collapsed states
     # (exact because state -> type is injective, validated above).
-    print("Collapsing reference by cell state and cell type...")
-    ref_cs, cs_names = collapse(reference, cell_state_labels)
     ct_names_list = list(dict.fromkeys(cell_type_labels))
     ct_names = tuple(ct_names_list)
     cs_to_idx = {cs: i for i, cs in enumerate(cs_names)}

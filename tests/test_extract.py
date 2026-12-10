@@ -196,3 +196,75 @@ class TestGetExpStat:
         sc_dat = np.array([[0.0, 0.0], [1.0, 2.0]])
         with pytest.raises(ValueError, match="positive library"):
             get_exp_stat(sc_dat, ["A", "B"])
+
+    def test_sparse_matches_dense_without_densifying(self):
+        import scipy.sparse
+
+        rng = np.random.default_rng(42)
+        n_cells, n_genes = 60, 40
+        dense = rng.poisson(0.6, size=(n_cells, n_genes)).astype(np.float64)
+        dense[:20, :5] += rng.poisson(20, size=(20, 5))
+        dense[20:40, 5:10] += rng.poisson(20, size=(20, 5))
+        dense[:, 10] = 15.0  # constant nonzero gene across all cells (tests Chan variance)
+        dense[:, 11] = 0.0  # all-zero gene
+        dense[dense.sum(axis=1) == 0, 0] = 1.0
+        cell_types = ["A"] * 20 + ["B"] * 20 + ["C"] * 20
+        cell_states = ["A1"] * 10 + ["A2"] * 10 + ["B1"] * 20 + ["C1"] * 20
+        gene_names = tuple(f"g{i}" for i in range(n_genes))
+
+        stat_dense = get_exp_stat(
+            dense, cell_types, cell_states, gene_names=gene_names, cell_count_cutoff=5
+        )
+        stat_sparse = get_exp_stat(
+            scipy.sparse.csr_matrix(dense.astype(np.float32)),
+            cell_types,
+            cell_states,
+            gene_names=gene_names,
+            cell_count_cutoff=5,
+        )
+        assert set(stat_sparse) == set(stat_dense)
+        for ct in stat_dense:
+            np.testing.assert_allclose(
+                stat_sparse[ct]["min_lfc"].to_numpy(),
+                stat_dense[ct]["min_lfc"].to_numpy(),
+                atol=1e-6,
+                rtol=1e-6,
+            )
+            np.testing.assert_allclose(
+                stat_sparse[ct]["pval_up_min"].to_numpy(),
+                stat_dense[ct]["pval_up_min"].to_numpy(),
+                atol=1e-6,
+                rtol=1e-5,
+            )
+
+    def test_get_exp_reuses_cached_z_ng_mal(self, monkeypatch):
+        from scprism.new_prism import new_prism
+        from scprism.run_prism import run_prism
+
+        rng = np.random.default_rng(7)
+        ref = rng.poisson(10, size=(12, 20)).astype(np.float64) + 1.0
+        mix = rng.poisson(50, size=(4, 20)).astype(np.float64) + 1.0
+        genes = [f"g{i}" for i in range(20)]
+        prism = new_prism(
+            ref,
+            ["tumor"] * 6 + ["env"] * 6,
+            ["t1"] * 3 + ["t2"] * 3 + ["e1"] * 6,
+            mix,
+            genes,
+            genes,
+            key="tumor",
+            outlier_cut=1.0,
+        )
+        scp = run_prism(prism, method="instaprism", update_gibbs=False)
+        assert scp.posterior_initial_cell_type.Z is None
+        assert scp.posterior_initial_cell_type.Z_ng_mal is not None
+
+        def _forbid_rebuild(*args, **kwargs):
+            raise AssertionError("rebuild_cell_type_z should not be called for cached tumor type")
+
+        import importlib
+
+        run_prism_mod = importlib.import_module("scprism.run_prism")
+        monkeypatch.setattr(run_prism_mod, "rebuild_cell_type_z", _forbid_rebuild)
+        df = get_exp(scp, "tumor", state_or_type="type")
+        np.testing.assert_array_equal(df.to_numpy(), scp.posterior_initial_cell_type.Z_ng_mal)

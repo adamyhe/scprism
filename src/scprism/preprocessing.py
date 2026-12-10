@@ -3,8 +3,36 @@ from __future__ import annotations
 import warnings
 from collections.abc import Sequence
 
+import numba
 import numpy as np
 import scipy.sparse
+
+
+@numba.njit(cache=True)
+def _collapse_csr_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    row_group: np.ndarray,
+    n_groups: int,
+    n_cols: int,
+) -> np.ndarray:
+    """Sum CSR rows by group directly into float64 ``(n_groups, n_cols)``.
+
+    Avoids copying ``data`` to float64 for float32/int32 scRNA-seq matrices and
+    avoids allocating a sparse indicator matrix.
+    """
+    out = np.zeros((n_groups, n_cols), dtype=np.float64)
+    n_rows = row_group.shape[0]
+    for i in range(n_rows):
+        grp = row_group[i]
+        if grp < 0:
+            continue
+        start = indptr[i]
+        end = indptr[i + 1]
+        for p in range(start, end):
+            out[grp, indices[p]] += float(data[p])
+    return out
 
 
 def norm_to_one(ref: np.ndarray, pseudo_min: float) -> np.ndarray:
@@ -19,7 +47,7 @@ def norm_to_one(ref: np.ndarray, pseudo_min: float) -> np.ndarray:
 
     all_positive = ref.min(axis=1) > 0
     if all_positive.any():
-        phi[all_positive] = ref[all_positive] / ref[all_positive].sum(axis=1, keepdims=True)
+        phi[all_positive] = ref[all_positive] / row_sums[all_positive]
 
     return phi
 
@@ -59,6 +87,14 @@ def collapse(
 
     n_groups = len(valid_labels)
     n_rows = ref.shape[0]
+    if scipy.sparse.isspmatrix_csr(ref):
+        row_group = np.full(n_rows, -1, dtype=np.int64)
+        for row_i, grp_i in zip(valid_indices, group_indices):
+            row_group[row_i] = grp_i
+        collapsed = _collapse_csr_nb(
+            ref.indptr, ref.indices, ref.data, row_group, n_groups, ref.shape[1]
+        )
+        return collapsed, tuple(valid_labels)
     # Sparse (K, M) indicator multiply sums every group in a single C/SpMM pass
     # with zero row-slice copies and without densifying a sparse reference.
     indicator = scipy.sparse.csr_matrix(
@@ -97,14 +133,15 @@ def validate_input(
         vmax = float(values.max()) if values.size else 0.0
     else:
         dense = np.asarray(arr)
-        vmin = float(dense.min())
-        vmax = float(dense.max())
-        values = dense
+        vmin = float(dense.min()) if dense.size else 0.0
+        vmax = float(dense.max()) if dense.size else 0.0
 
+    # min/max propagate NaN and +-inf in NumPy, so checking their finiteness
+    # avoids allocating a full boolean array for a third pass over all entries.
+    if not (np.isfinite(vmin) and np.isfinite(vmax)):
+        raise ValueError(f"{name} contains NaN or infinite values.")
     if vmin < 0:
         raise ValueError(f"{name} contains negative values; expected raw counts.")
-    if not np.isfinite(values).all():
-        raise ValueError(f"{name} contains NaN or infinite values.")
 
     if vmax <= 1.0:
         warnings.warn(
@@ -116,13 +153,12 @@ def validate_input(
         )
 
 
-def filter_bulk_outlier(
-    mixture: np.ndarray,
-    gene_names: tuple[str, ...],
+def _bulk_outlier_keep_mask(
+    mixture: np.ndarray | scipy.sparse.spmatrix,
     outlier_cut: float = 0.01,
     outlier_fraction: float = 0.1,
-) -> tuple[np.ndarray, tuple[str, ...]]:
-    """Remove genes where expression fraction > outlier_cut in > outlier_fraction of samples."""
+) -> np.ndarray:
+    """Boolean mask of bulk genes passing the outlier filter (True = keep)."""
     if scipy.sparse.issparse(mixture):
         # Sparse route: ``sum(axis=1)`` yields a matrix and takes no
         # ``keepdims``, and ``mixture / row_sums`` would densify. ``multiply``
@@ -136,10 +172,21 @@ def filter_bulk_outlier(
         is_outlier: np.ndarray = over / mixture.shape[0] > outlier_fraction
     else:
         row_sums = mixture.sum(axis=1, keepdims=True)
-        norm = mixture / row_sums
-        is_outlier = (norm > outlier_cut).sum(axis=0) / norm.shape[0] > outlier_fraction
+        # Compare without dividing the full (N, G) matrix into a float64 copy.
+        over = ((mixture > row_sums * outlier_cut) & (row_sums > 0)).sum(axis=0)
+        is_outlier = over / mixture.shape[0] > outlier_fraction
     n_outliers = int(is_outlier.sum())
     print(f"Number of outlier genes filtered from mixture = {n_outliers}")
-    keep = ~is_outlier
+    return ~is_outlier
+
+
+def filter_bulk_outlier(
+    mixture: np.ndarray,
+    gene_names: tuple[str, ...],
+    outlier_cut: float = 0.01,
+    outlier_fraction: float = 0.1,
+) -> tuple[np.ndarray, tuple[str, ...]]:
+    """Remove genes where expression fraction > outlier_cut in > outlier_fraction of samples."""
+    keep = _bulk_outlier_keep_mask(mixture, outlier_cut, outlier_fraction)
     kept_genes = tuple(g for g, k in zip(gene_names, keep) if k)
     return mixture[:, keep], kept_genes
