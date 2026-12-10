@@ -1,14 +1,43 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
 
 [project]
 name = "scprism"
 version = "0.1.0"
-description = "scprism: Bayesian cell type deconvolution for bulk RNA-seq"
+description = "Scalable, GPU-accelerated Bayesian cell type and gene expression deconvolution for bulk RNA-seq"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
+authors = [
+    { name = "Adam Youlin He", email = "ayhe@stanford.edu" },
+]
+keywords = [
+    "anndata",
+    "bayesian-inference",
+    "bayesprism",
+    "bioinformatics",
+    "bulk-rna-seq",
+    "cell-type-deconvolution",
+    "instaprism",
+    "pytorch",
+    "scverse",
+    "single-cell",
+    "triton",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
@@ -23,6 +52,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/adamyhe/scprism"
 Repository = "https://github.com/adamyhe/scprism"
+Documentation = "https://github.com/adamyhe/scprism/blob/main/docs/README.md"
 Issues = "https://github.com/adamyhe/scprism/issues"
 
 [project.optional-dependencies]
@@ -44,11 +74,20 @@ dev = [
     "ipywidgets>=8",
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/scprism"]
 
-[tool.setuptools.package-data]
-scprism = ["data/*.gz"]
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "CITATION.cff",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "docs",
+    "pyproject.toml",
+    "src",
+    "tests",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

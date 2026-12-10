@@ -162,6 +162,7 @@ uv run pytest tests/test_instaprism_equivalence.py -m fullequiv        # full ti
 | `benchmark_tumor_embedding.py` | Conditional-EM speed plus `eta`/`omega` drift against NumPy exact Gibbs |
 | `benchmark_tumor_final_theta.py` | Batched tumor final-theta pass vs per-sample loop (and Triton gate) |
 | `benchmark_embedding_roundtrip.py` | Embedding EM loop per-cycle M-step round-trip cost |
+| `paper/run_all.sh` | Portable technical-note suite (B1–B5): TCGA-GBM parity/runtime, cohort/sparse scaling, ablations, embedding, ground truth |
 
 ## Backend runtime benchmarks
 
@@ -213,8 +214,8 @@ uv run python benchmarks/benchmark_tumor_embedding.py --full --generated
 
 Numba's OpenMP threading layer and PyTorch's cannot both initialize in one
 process. `import scprism` therefore pins Numba's threading layer once at import
-time in `scprism/_threading.py` (keeping `omp` if Torch is not yet imported, or
-selecting `workqueue` if Torch is already loaded). Setting
+time in `scprism/_threading.py` (keeping `omp` when PyTorch is not installed, or
+selecting `workqueue` whenever `torch` is loaded or importable). Setting
 `NUMBA_THREADING_LAYER=workqueue` (or `tbb`) explicitly is always respected.
 
 ## Continuous integration

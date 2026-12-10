@@ -2,7 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/scprism.svg)](https://pypi.org/project/scprism/)
 [![CI](https://github.com/adamyhe/scprism/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adamyhe/scprism/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 `scprism` is a Python port of **BayesPrism** ([paper](https://www.nature.com/articles/s43018-022-00356-3) | [code](https://github.com/Danko-Lab/BayesPrism)) for Bayesian cell-type deconvolution and tumor-program embedding from bulk RNA-seq and scRNA-seq references. It also implements **InstaPrism** ([paper](https://academic.oup.com/bioinformatics/article/40/7/btae440/7708397) | [code](https://github.com/humengying0907/InstaPrism)) deterministic fixed-point deconvolution and adds optional **PyTorch / Triton** GPU acceleration.
 
@@ -14,10 +14,10 @@
 
 | Method | Backends | Notes |
 | --- | --- | --- |
-| `"bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Exact multinomial Gibbs (fused Triton CUDA kernel on NVIDIA Volta+ GPUs) + optional `allocation_sampler="poisson"` |
-| `"instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Deterministic fixed point matching R InstaPrism to ~1e-13 on CPU (BLAS GEMM / Numba CSR) + CUDA/MPS GPU |
+| `"bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Exact multinomial and optional `allocation_sampler="poisson"` Gibbs (fused Triton CUDA allocation + Dirichlet kernels on NVIDIA Volta+ GPUs) |
+| `"instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Deterministic fixed point matching R InstaPrism to ~1e-14 on CPU (BLAS GEMM / Numba CSR) + CUDA-graphed / factored Triton and MPS GPU |
 
-- Optional `AnnData` interoperability (`new_prism_from_adata()`, `scprism_to_adata()`) without requiring `anndata` or `scanpy` as dependencies.
+- Direct scverse / `AnnData` I/O (`new_prism_from_adata()`, `scprism_to_adata()`) without requiring `anndata` or `scanpy` as dependencies.
 - Verified against R BayesPrism and R InstaPrism reference outputs.
 
 ## Installation
@@ -109,4 +109,4 @@ If you use `scprism`, please cite this software (see [CITATION.cff](CITATION.cff
 
 ## License
 
-Distributed under the terms of the [MIT License](LICENSE).
+Distributed under the terms of the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`). See [NOTICE](NOTICE) for third-party copyright and attribution notices (BayesPrism, InstaPrism, and `Rcgmin`).

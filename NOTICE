@@ -1,0 +1,31 @@
+scprism
+Copyright (c) 2026 Adam Youlin He
+
+This software is licensed under the GNU General Public License, version 3 or
+(at your option) any later version (GPL-3.0-or-later). See the LICENSE file
+for the full license text.
+
+This project incorporates algorithms, code ports, and bundled annotation tables
+derived from the following GNU GPL-licensed works:
+
+1. BayesPrism
+   Authors: Tinyi Chu, Zhong Wang, Dana Pe'er, Charles G. Danko (Danko Lab)
+   Source:  https://github.com/Danko-Lab/BayesPrism
+   License: GPL-2 | GPL-3
+   Scope:   Core deconvolution workflow, MAP/MLE reference updating, tumor
+            embedding, and bundled gene-list / GENCODE v22 annotation tables
+            (src/scprism/data/).
+
+2. InstaPrism
+   Authors: Mengying Hu, Maria Chikina
+   Source:  https://github.com/humengying0907/InstaPrism
+   License: GPL-3.0
+   Scope:   Deterministic fixed-point deconvolution algorithm
+            (src/scprism/sampler/instaprism_backend.py and GPU counterpart).
+
+3. Rcgmin
+   Author:  John C. Nash (2009)
+   Source:  https://cran.r-project.org/package=Rcgmin
+   License: GPL-2 | GPL-3
+   Scope:   Dai-Yuan conjugate gradient minimizer
+            (src/scprism/optimization/rcgminu.py).

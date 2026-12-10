@@ -61,13 +61,15 @@ device explicitly.
 
 - **NVIDIA CUDA**: supported by both `"bayesprism"` and `"instaprism"` via
   `backend="torch"` / `"torch_cuda"`.
-  - `TorchGibbsBackend` automatically uses a fused Triton exact-multinomial
-    kernel on NVIDIA CUDA compute capability >= 7.0 in `float32`
-    (`compile=False`), giving ~5x faster Gibbs iterations and avoiding `(N, G, K)`
-    allocation tensors.
+  - `TorchGibbsBackend` automatically uses fused Triton kernels for both
+    exact-multinomial and Poisson allocation plus the Gamma/Dirichlet update on
+    NVIDIA CUDA compute capability >= 7.0 in `float32` (`compile=False`), giving
+    ~26x faster exact Gibbs and ~8x faster Poisson Gibbs than eager PyTorch with
+    ~6x less GPU VRAM while avoiding `(N, G, K)` allocation tensors.
   - `TorchInstaPrismBackend` uses CUDA graphs for shared-reference fixed-point
-    blocks and a fused Triton batched-matvec kernel for large per-sample
-    tumor-mode batches on Volta+ GPUs.
+    blocks and a factored Triton kernel (`triton_fused_z_tumor`) for large
+    tumor-mode cohorts (`N >= 500`) so no `(N, C, G)` reference tensor is
+    materialized.
 - **AMD ROCm**: PyTorch's ROCm builds reuse the `torch.cuda` API, so
   `backend="torch"` / `"torch_cuda"` targets AMD GPUs transparently when a ROCm
   build of `torch` is installed (untested on ROCm hardware in this project;
@@ -134,10 +136,11 @@ Z_ngk ~ Poisson(X_ng * pi_ngk)
 ```
 
 This relaxes the exact per-gene constraint (`sum_k Z_ngk = X_ng` holds in
-expectation rather than per draw) while still running a full Gibbs chain. It is
-a faster approximate Gibbs mode on both CPU and GPU; on Volta+ NVIDIA GPUs the
-fused Triton exact kernel closes most of the gap while remaining exact
-multinomial (and avoiding `(N, G, K)` intermediates).
+expectation rather than per draw) while still running a full Gibbs chain. On
+Volta+ NVIDIA GPUs both exact-multinomial and Poisson modes dispatch to fused
+Triton kernels (Knuth + cancellation-free `float32` Stirling PTRS for Poisson),
+matching the same low VRAM footprint while running ~1.25x faster than exact
+multinomial.
 
 ## InstaPrism
 
