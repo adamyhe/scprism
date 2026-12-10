@@ -25,7 +25,8 @@ parse_args <- function(args) {
     run_bayesprism = FALSE,
     include_default_maxit = FALSE,
     with_embedding = FALSE,
-    embedding_cycles = 20L
+    embedding_cycles = 20L,
+    worker_task = NA_character_
   )
   i <- 1L
   while (i <= length(args)) {
@@ -48,6 +49,8 @@ parse_args <- function(args) {
       opts$with_embedding <- TRUE
     } else if (a == "--embedding-cycles") {
       i <- i + 1L; opts$embedding_cycles <- as.integer(args[[i]])
+    } else if (a == "--worker-task") {
+      i <- i + 1L; opts$worker_task <- args[[i]]
     } else {
       stop(sprintf("Unknown argument: %s", a))
     }
@@ -170,37 +173,57 @@ if (has_ip && has_bp) {
     library(InstaPrism)
   })
   myPrism <- build_prism_obj()
+  bulk_expr_gn <- t(myPrism@mixture)
   n_iter <- max(100L, 2L * nrow(phi_cs))
 
   for (nc in unique(c(1L, opts$n_cores))) {
-    for (do_update in c(FALSE, TRUE)) {
-      lbl <- sprintf("r_instaprism_%s_%dt", if (do_update) "workflow" else "initial", nc)
-      cat(sprintf("[R-bench] Running %s ...\n", lbl))
-      ts <- numeric(opts$repeats)
-      for (r in seq_len(opts$repeats)) {
-        t0 <- proc.time()[["elapsed"]]
-        res_ip <- InstaPrism::InstaPrism(
-          input_type = "prism",
-          prismObj = myPrism,
-          n.iter = n_iter,
-          n.core = nc,
-          update = do_update
-        )
-        ts[[r]] <- proc.time()[["elapsed"]] - t0
-      }
-      rows[[length(rows) + 1L]] <- list(
-        label = lbl,
-        tool = "R_InstaPrism",
-        method = "instaprism",
-        update = do_update,
-        n_cores = nc,
-        n_iter = n_iter,
-        shape = list(N = nrow(mixture), G = ncol(mixture), K_state = nrow(phi_cs), C_type = nrow(phi_ct)),
-        timing = list(total = summarize_times(ts)),
-        memory = list(peak_rss_mb = read_vmhwm_mb())
+    lbl_wf <- sprintf("r_instaprism_workflow_%dt", nc)
+    if (!is.na(opts$worker_task) && opts$worker_task != lbl_wf) next
+    cat(sprintf("[R-bench] Running %s (repeats=%d, n_iter=%d) ...\n", lbl_wf, opts$repeats, n_iter))
+    ts_init <- numeric(opts$repeats)
+    ts_upd <- numeric(opts$repeats)
+    ts_tot <- numeric(opts$repeats)
+    for (r in seq_len(opts$repeats)) {
+      t0 <- proc.time()[["elapsed"]]
+      res_ip <- InstaPrism::InstaPrism(
+        input_type = "prism",
+        prismObj = myPrism,
+        n.iter = n_iter,
+        n.core = nc
       )
-      cat(sprintf("[R-bench] Done %s: median=%.3fs\n", lbl, stats::median(ts)))
+      t1 <- proc.time()[["elapsed"]]
+      res_upd <- InstaPrism::InstaPrism_update(
+        InstaPrism_obj = res_ip,
+        bulk_Expr = bulk_expr_gn,
+        key = key,
+        n.iter = 100L,
+        n.core = nc
+      )
+      t2 <- proc.time()[["elapsed"]]
+      ts_init[[r]] <- t1 - t0
+      ts_upd[[r]] <- t2 - t1
+      ts_tot[[r]] <- t2 - t0
     }
+    rows[[length(rows) + 1L]] <- list(
+      label = lbl_wf,
+      tool = "R_InstaPrism",
+      method = "instaprism",
+      update = TRUE,
+      n_cores = nc,
+      n_iter = n_iter,
+      update_n_iter = 100L,
+      shape = list(N = nrow(mixture), G = ncol(mixture), K_state = nrow(phi_cs), C_type = nrow(phi_ct)),
+      timing = list(
+        total = summarize_times(ts_tot),
+        initial_inference = summarize_times(ts_init),
+        update_and_final = summarize_times(ts_upd)
+      ),
+      memory = list(peak_rss_mb = read_vmhwm_mb())
+    )
+    cat(sprintf(
+      "[R-bench] Done %s: median=%.3fs (init=%.3fs, upd+final=%.3fs, peak_rss=%.0f MB)\n",
+      lbl_wf, stats::median(ts_tot), stats::median(ts_init), stats::median(ts_upd), read_vmhwm_mb()
+    ))
   }
 } else {
   cat("[R-bench] Skipping R InstaPrism (requires both BayesPrism and InstaPrism R packages).\n")
@@ -221,6 +244,7 @@ if (has_bp && opts$run_bayesprism) {
   bp_res_500 <- NULL
   for (mx in maxits) {
     lbl <- sprintf("r_bayesprism_maxit%d_%dt", mx, opts$n_cores)
+    if (!is.na(opts$worker_task) && opts$worker_task != lbl) next
     cat(sprintf("[R-bench] Running %s ...\n", lbl))
     t0 <- proc.time()[["elapsed"]]
     bp_res <- BayesPrism::run.prism(
@@ -247,7 +271,7 @@ if (has_bp && opts$run_bayesprism) {
       timing = list(total = summarize_times(c(dt))),
       memory = list(peak_rss_mb = read_vmhwm_mb())
     )
-    cat(sprintf("[R-bench] Done %s: %.3fs\n", lbl, dt))
+    cat(sprintf("[R-bench] Done %s: %.3fs (peak_rss=%.0f MB)\n", lbl, dt, read_vmhwm_mb()))
   }
 
   if (opts$with_embedding && !is.null(bp_res_500)) {
@@ -274,7 +298,7 @@ if (has_bp && opts$run_bayesprism) {
       timing = list(total = summarize_times(c(dt))),
       memory = list(peak_rss_mb = read_vmhwm_mb())
     )
-    cat(sprintf("[R-bench] Done %s: %.3fs\n", lbl, dt))
+    cat(sprintf("[R-bench] Done %s: %.3fs (peak_rss=%.0f MB)\n", lbl, dt, read_vmhwm_mb()))
   }
 }
 
