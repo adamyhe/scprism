@@ -287,11 +287,19 @@ class TestNumbaGibbs:
         ref_be = NumpyGibbsBackend(use_numba=False)
 
         Z_nb, th_nb, cv_nb, _ = nb_be.run_all_joint(X, phi, ctrl, n_jobs=2)
-        Z_ref, th_ref, _, _ = ref_be.run_all_joint(X, phi, ctrl, n_jobs=1)
+        Z_ref, th_ref, cv_ref, _ = ref_be.run_all_joint(X, phi, ctrl, n_jobs=1)
 
         np.testing.assert_allclose(th_nb, th_ref, atol=0.025)
         np.testing.assert_allclose(th_nb.sum(axis=1), 1.0, atol=1e-12)
         assert np.all(np.isfinite(cv_nb)) and np.all(cv_nb >= 0.0)
+        # Posterior uncertainty (CV and SD) parity against pure-NumPy reference
+        stable = (th_ref >= 0.05) & np.isfinite(cv_ref) & (cv_ref > 0.0)
+        assert np.any(stable)
+        cv_ratio = np.median(cv_nb[stable] / cv_ref[stable])
+        assert 0.80 <= cv_ratio <= 1.25
+        sd_nb = th_nb * cv_nb
+        sd_ref = th_ref * cv_ref
+        assert np.corrcoef(sd_nb[stable], sd_ref[stable])[0, 1] > 0.85
         if allocation_sampler == "exact":
             np.testing.assert_allclose(Z_nb.sum(axis=2), X, rtol=1e-12, atol=1e-10)
 
