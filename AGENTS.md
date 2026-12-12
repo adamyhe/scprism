@@ -39,7 +39,7 @@ Current backends:
 Important implementation details:
 
 - `TorchGibbsBackend` and `TorchInstaPrismBackend` default to `compile=False`.
-- Numba (`numba>=0.58`) is a core dependency used by `optimize_psi` (threaded over cell types), `InstaPrismBackend` CSR/tumor/Z kernels, and host-side expected-Z statistics in `sampler/_allocation.py`.
+- Numba (`numba>=0.58`) is a core dependency used by `optimize_psi` (threaded over cell types), fused SIMD-tiled CPU Gibbs kernels (`sampler/numba_gibbs.py`, default in `NumpyGibbsBackend(use_numba=True)`), `InstaPrismBackend` CSR/tumor/Z kernels, and host-side expected-Z statistics in `sampler/_allocation.py`.
 - `InstaPrismBackend` runs dense shared-phi input through a batched two-GEMM fixed point (`sampler/_batched_fixed_point.py`) with BLAS threads capped at `n_jobs` via `threadpoolctl`. CSR input and the tumor final pass use per-sample Numba kernels.
 - `TorchInstaPrismBackend` stops at the exact first converging iteration regardless of `check_every` (`_StopRule`) and replays CUDA graphs on NVIDIA CUDA (`_iterate_fixed_point`).
 - Gibbs backends support `inference_options={"allocation_sampler": "poisson"}` as an explicit approximate allocation mode across NumPy and Torch; `allocation_sampler="exact"` remains the default.

@@ -4,6 +4,18 @@ All notable changes to `scprism` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-12
+
+### Added
+
+- **Fused SIMD-tiled Numba CPU Gibbs sampler (`src/scprism/sampler/numba_gibbs.py`):**
+  - Default CPU Gibbs backend (`NumpyGibbsBackend(use_numba=True)`, with `use_numba=False` retaining the pure-NumPy reference path) covering all five Gibbs modes: full joint (`run_all_joint`), direct cell-type merged joint (`run_all_joint_merged`), shared-reference theta-only (`run_all_theta_only`), per-patient tumor-mode theta-only (`run_all_theta_only_tumor`), and conditional tumor-embedding Gibbs (`run_all_joint_conditional` and `run_all_joint_conditional_stats`).
+  - Streams native `(K, G)` references in `B = 64` unit-stride tiles with `error_model="numpy"` and architecture-independent LLVM IR (`llvm.cttz`, bitcasts, zero-multiply lane-parallel Xoshiro256++ PRNG), auto-vectorizing cleanly across AVX-512, AVX2, AVX1, SSE2, and ARM64 NEON.
+  - Uses exact Bernoulli/exponential zero-squeezes (`V > n * p` / `V > lam`), branchless 64-bit bitmasks, vectorized BTRS/PTRS first-attempt fast and slow acceptance tests with inlined `log` and Stirling tails, and per-sample deterministic seeding (bitwise reproducible across `n_jobs` and sparse CSR row chunks).
+  - Eliminates the `(N, G, K_state)` intermediate block during initial inference (`keep_cell_state_z=False`) and uses `O(n_workers * K * G)` accumulators for conditional embedding statistics.
+  - On full TCGA-GBM (`N=169, G=16,145, K=73, C=6`, 8 CPU threads), runs exact CPU Gibbs in **320.2 s (5.34 min)** (**11.5× faster** than 8-core R BayesPrism at 3,669.9 s; `r = 1.00000`, `max|Δ| = 2.19e-4`) and Poisson CPU Gibbs in **185.0 s (3.08 min)** (**19.8× faster**; `r = 1.00000`, `max|Δ| = 2.64e-4`), cutting peak RSS **8.2×** from 6.19 GB to 758 MB.
+- **Benchmark harness:** Added per-repeat garbage collection and `VmRSS` / `VmHWM` memory snapshots to `benchmarks/paper/bench_r_gbm.R`, and added CPU Gibbs B1 benchmark rows to `benchmarks/paper/results/workstation_rtx5080/`.
+
 ## [0.1.1] - 2026-12-10
 
 ### Changed
@@ -40,5 +52,6 @@ Initial public release of `scprism`.
 - **Validation & benchmarks:** Unit, workflow, Torch/Triton, and R BayesPrism / R InstaPrism equivalence suites (`tests/`), plus the portable benchmark suite under `benchmarks/paper/` (B1–B5 and companion R harness) and Colab tutorials under `notebooks/`.
 - **Packaging & licensing:** `hatchling` (PEP 639) build backend supporting Python 3.10–3.14, licensed under `GPL-3.0-or-later` (`LICENSE` and third-party attributions in `NOTICE`).
 
+[0.2.0]: https://github.com/adamyhe/scprism/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/adamyhe/scprism/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/adamyhe/scprism/releases/tag/v0.1.0

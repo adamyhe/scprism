@@ -313,6 +313,11 @@ class TorchGibbsBackend:
         """Whether this backend dispatches to its Triton kernels."""
         return self._use_triton
 
+    @property
+    def supports_merged_joint(self) -> bool:
+        """Whether ``run_all_joint_merged`` is active on this backend."""
+        return self._use_triton
+
     def _to(self, arr: np.ndarray) -> "torch.Tensor":
         return _stage_to_device(self._pinned_cache, arr, self.device, self.dtype)
 

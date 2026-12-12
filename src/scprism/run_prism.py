@@ -523,12 +523,18 @@ def _initial_posteriors(
         Z_ng_mal = None
         mal_idx = -1
         run_merged = getattr(backend_obj, "run_all_joint_merged", None)
-        use_merged_triton = (
+        use_merged_joint = (
             not keep_cell_state_z
             and run_merged is not None
-            and bool(getattr(backend_obj, "uses_triton", False))
+            and bool(
+                getattr(
+                    backend_obj,
+                    "supports_merged_joint",
+                    getattr(backend_obj, "uses_triton", False),
+                )
+            )
         )
-        if use_merged_triton:
+        if use_merged_joint:
             state_order, type_start, cell_types = merge_plan(
                 prism.phi_cell_state.cell_names, prism.map
             )

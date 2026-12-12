@@ -135,20 +135,29 @@ def test_deterministic_methods_never_ask_for_a_cell_state_z(method, monkeypatch)
         )
 
 
-def test_gibbs_still_goes_through_run_all_joint():
+def test_gibbs_uses_merged_joint_and_never_takes_theta_shortcut():
     """Gibbs Z is a Monte Carlo average over sampled allocations, not a function
-    of theta, so it cannot take the shortcut -- it builds the block and merges on
-    the host, then drops it."""
+    of theta, so it never takes the deterministic theta-only shortcut. With
+    Numba enabled it accumulates cell-type Z directly via run_all_joint_merged
+    when keep_cell_state_z=False, and falls back to run_all_joint when
+    keep_cell_state_z=True."""
     from scprism.sampler.numpy_backend import NumpyGibbsBackend
 
-    calls = []
-    original = NumpyGibbsBackend.run_all_joint
+    merged_calls = []
+    joint_calls = []
+    orig_merged = NumpyGibbsBackend.run_all_joint_merged
+    orig_joint = NumpyGibbsBackend.run_all_joint
 
-    def _spy(self, *args, **kwargs):
-        calls.append(1)
-        return original(self, *args, **kwargs)
+    def _spy_merged(self, *args, **kwargs):
+        merged_calls.append(1)
+        return orig_merged(self, *args, **kwargs)
 
-    NumpyGibbsBackend.run_all_joint = _spy
+    def _spy_joint(self, *args, **kwargs):
+        joint_calls.append(1)
+        return orig_joint(self, *args, **kwargs)
+
+    NumpyGibbsBackend.run_all_joint_merged = _spy_merged
+    NumpyGibbsBackend.run_all_joint = _spy_joint
     try:
         scp = run_prism(
             _prism(),
@@ -156,11 +165,22 @@ def test_gibbs_still_goes_through_run_all_joint():
             update_gibbs=False,
             inference_options=dict(chain_length=40, burn_in=20, thinning=1, seed=1),
         )
+        scp_keep = run_prism(
+            _prism(),
+            method="bayesprism",
+            update_gibbs=False,
+            keep_cell_state_z=True,
+            inference_options=dict(chain_length=40, burn_in=20, thinning=1, seed=1),
+        )
     finally:
-        NumpyGibbsBackend.run_all_joint = original
-    assert calls == [1]
+        NumpyGibbsBackend.run_all_joint_merged = orig_merged
+        NumpyGibbsBackend.run_all_joint = orig_joint
+    assert merged_calls == [1]
+    assert joint_calls == [1]
     assert scp.posterior_initial_cell_state.Z is None
     assert scp.posterior_initial_cell_type.Z.shape == (3, 40, len(CELL_MAP))
+    assert scp_keep.posterior_initial_cell_state.Z is not None
+    assert scp_keep.posterior_initial_cell_state.Z.shape == (3, 40, 6)
 
 
 def test_parallel_is_safe_tracks_the_openmp_conflict(monkeypatch):

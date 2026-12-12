@@ -15,7 +15,7 @@
 
 | Method | Backends | Notes |
 | --- | --- | --- |
-| `"bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Exact multinomial and optional `allocation_sampler="poisson"` Gibbs (fused Triton CUDA allocation + Dirichlet kernels on NVIDIA Volta+ GPUs) |
+| `"bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Exact multinomial and optional `allocation_sampler="poisson"` Gibbs (fused SIMD-tiled Numba CPU kernels + fused Triton CUDA allocation & Dirichlet kernels on NVIDIA Volta+ GPUs) |
 | `"instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Deterministic fixed point matching R InstaPrism to ~1e-14 on CPU (BLAS GEMM / Numba CSR) + CUDA-graphed / factored Triton and MPS GPU |
 
 - Direct scverse / `AnnData` I/O (`Prism.from_adata()`, `res.to_adata()`) without requiring `anndata` or `scanpy` as dependencies.
