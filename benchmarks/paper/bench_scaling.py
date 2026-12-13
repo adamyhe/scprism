@@ -151,7 +151,7 @@ def _bench_cohort_scaling(
                 "bayesprism",
                 "torch_cuda",
                 dict(gibbs_ctrl, allocation_sampler="exact"),
-                1000 if not quick else max(n_list),
+                max(n_list),
             )
         )
         modes.append(
@@ -160,7 +160,7 @@ def _bench_cohort_scaling(
                 "bayesprism",
                 "torch_cuda",
                 dict(gibbs_ctrl, allocation_sampler="poisson"),
-                500 if not quick else max(n_list),
+                max(n_list),
             )
         )
     elif has_mps:
