@@ -107,7 +107,11 @@ def main(argv: list[str] | None = None) -> int:
     cycle = 5 if quick else 20
     n_programs = 5
     exact_opts = dict(gibbs_ctrl, allocation_sampler="exact")
-    pois_opts = dict(gibbs_ctrl, allocation_sampler="poisson")
+    # Use a distinct seed for hybrid CV passes so CUDA hybrid runs do not share
+    # the reference CUDA Gibbs random stream (apples-to-apples with CPU hybrid).
+    hybrid_seed = int(gibbs_ctrl["seed"]) + 1
+    hybrid_exact_opts = dict(exact_opts, seed=hybrid_seed)
+    hybrid_pois_opts = dict(gibbs_ctrl, allocation_sampler="poisson", seed=hybrid_seed)
 
     r_theta = (
         r_refs["r_bayesprism_theta_final"]
@@ -130,14 +134,14 @@ def main(argv: list[str] | None = None) -> int:
     # --- Part A: Main Deconvolution (Pure IP vs Hybrid compute_cv=True vs Full BP Exact) ---
     deconv_specs: list[tuple[str, str, str, bool, dict[str, Any] | None, int, bool]] = [
         ("ip_cpu_8t", "instaprism", "numpy", False, None, reps, True),
-        ("hybrid_exact_cpu_8t", "instaprism", "numpy", True, exact_opts, 1, False),
+        ("hybrid_exact_cpu_8t", "instaprism", "numpy", True, hybrid_exact_opts, 1, False),
     ]
     if has_cuda:
         deconv_specs.extend(
             [
                 ("ip_cuda", "instaprism", "torch_cuda", False, None, reps, True),
-                ("hybrid_exact_cuda", "instaprism", "torch_cuda", True, exact_opts, reps, True),
-                ("hybrid_poisson_cuda", "instaprism", "torch_cuda", True, pois_opts, reps, True),
+                ("hybrid_exact_cuda", "instaprism", "torch_cuda", True, hybrid_exact_opts, reps, True),
+                ("hybrid_poisson_cuda", "instaprism", "torch_cuda", True, hybrid_pois_opts, reps, True),
                 ("full_bp_exact_cuda", "bayesprism", "torch_cuda", False, exact_opts, 1, True),
             ]
         )
@@ -219,14 +223,14 @@ def main(argv: list[str] | None = None) -> int:
 
     embed_specs: list[tuple[str, str, str, bool, dict[str, Any] | None, int, bool]] = [
         ("fp_cpu_8t", "fixed_point", "numpy", False, None, reps, True),
-        ("hybrid_exact_cpu_8t", "fixed_point", "numpy", True, exact_opts, 1, False),
+        ("hybrid_exact_cpu_8t", "fixed_point", "numpy", True, hybrid_exact_opts, 1, False),
     ]
     if has_cuda:
         embed_specs.extend(
             [
                 ("fp_cuda", "fixed_point", "torch_cuda", False, None, reps, True),
-                ("hybrid_exact_cuda", "fixed_point", "torch_cuda", True, exact_opts, reps, True),
-                ("hybrid_poisson_cuda", "fixed_point", "torch_cuda", True, pois_opts, reps, True),
+                ("hybrid_exact_cuda", "fixed_point", "torch_cuda", True, hybrid_exact_opts, reps, True),
+                ("hybrid_poisson_cuda", "fixed_point", "torch_cuda", True, hybrid_pois_opts, reps, True),
                 ("full_gibbs_exact_cuda", "gibbs", "torch_cuda", False, exact_opts, 1, False),
             ]
         )
