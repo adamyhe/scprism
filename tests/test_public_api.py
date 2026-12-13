@@ -199,6 +199,27 @@ def test_prism_and_scprism_method_workflow():
     assert isinstance(res_updated, SCPrism)
     assert res_updated.get_fraction().shape == (3, 3)
 
+    # Hybrid workflow: InstaPrism initial + reference update -> BayesPrism final Gibbs pass
+    res_hybrid = res.update_theta(
+        method="bayesprism",
+        inference_options={"chain_length": 20, "burn_in": 8, "thinning": 2, "seed": 7},
+        optimization_options={"max_iter": 20},
+    )
+    assert res_hybrid.control_param["method_used"] == "bayesprism"
+    assert res_hybrid.control_param["backend_requested"] == "numpy"
+    assert res_hybrid.control_param["backend_used"] == "NumpyGibbsBackend"
+    assert res_hybrid.posterior_theta_f is not None
+    assert np.isfinite(res_hybrid.posterior_theta_f.theta_cv).all()
+
+    # Cross-method update_theta with inference_options=None must not leak InstaPrism options
+    res_hybrid_default = res.update_theta(
+        method="bayesprism",
+        optimization_options={"max_iter": 20},
+    )
+    assert res_hybrid_default.control_param["method_used"] == "bayesprism"
+    assert res_hybrid_default.posterior_theta_f is not None
+    assert np.isfinite(res_hybrid_default.posterior_theta_f.theta_cv).all()
+
     eta_prior = np.array(
         [
             [0.5, 0.05, 0.05, 0.05, 0.3, 0.05],

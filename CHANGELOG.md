@@ -18,10 +18,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- **Tumor-program embedding defaults & method naming (`learn_embedding`, `learn_embedding_nmf`):**
+- **Tumor-program embedding defaults, method naming & `omega_cv` (`learn_embedding`, `learn_embedding_nmf`, `EmbeddingResult`):**
   - Renamed embedding E-step methods to `method="fixed_point"` (our deterministic constrained fixed-point E-step, now the **default** even on `SCPrism` results produced with BayesPrism Gibbs) and `method="gibbs"` (accepting `"bayesprism"` as an alias for BayesPrism-equivalent Monte Carlo EM).
   - Removed `method="instaprism"` on `learn_embedding()` / `learn_embedding_nmf()` since InstaPrism does not implement tumor-program embedding.
-  - When `backend=None`, `learn_embedding()` still inherits the compatible compute `backend` from the `SCPrism` result without leaking Gibbs-only `inference_options` into fixed-point runs.
+  - Exposed posterior coefficients of variation on `EmbeddingResult.omega_cv` (exported to `adata.obsm["scprism_embedding_omega_cv"]` in `to_adata()`): automatically populated for `method="gibbs"`, and opt-in via `compute_cv=True` (with optional `cv_inference_options`) for `method="fixed_point"`, running a single post-convergence conditional Gibbs pass on the converged programs (`ρ = 0.9996` vs. 20-cycle Gibbs MCEM on TCGA-GBM, 15× faster on GPU).
+  - When `backend=None`, `learn_embedding()` and `SCPrism.update_theta()` inherit the compatible compute `backend` from the `SCPrism` result without leaking method-specific `inference_options` across fixed-point and Gibbs calls (enabling hybrid workflows such as `prism.run(method="instaprism").update_theta(method="bayesprism")`).
 
 ## [0.1.1] - 2026-12-10
 

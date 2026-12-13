@@ -817,22 +817,32 @@ def update_theta(
     stored options, so the default of 1 runs the reference update serially
     even if the original run used more workers.
     """
+    stored_backend = scp_result.control_param.get("backend_requested")
+    stored_method_req = scp_result.control_param.get("method_requested")
+    stored_method_used = scp_result.control_param.get("method_used") or stored_method_req
     if method is None and backend is None:
-        stored_backend = scp_result.control_param.get("backend_requested")
-        stored_method = scp_result.control_param.get("method_requested")
         if (
-            isinstance(stored_method, str)
-            and stored_method in _METHOD_BACKEND_LOADERS
+            isinstance(stored_method_req, str)
+            and stored_method_req in _METHOD_BACKEND_LOADERS
             and isinstance(stored_backend, str)
         ):
-            method = stored_method
+            method = stored_method_req
+            backend = stored_backend
+    elif method is not None and backend is None:
+        method_key = method.strip().lower()
+        if (
+            method_key in _METHOD_BACKEND_LOADERS
+            and isinstance(stored_backend, str)
+            and stored_backend.strip().lower() in _METHOD_BACKEND_LOADERS[method_key]
+        ):
             backend = stored_backend
     backend_resolution = _resolve_method_backend(method, backend)
     backend_obj = backend_resolution.backend
+    same_method = stored_method_used == backend_resolution.method_used
     selected_inference = (
         inference_options
         if inference_options is not None
-        else scp_result.control_param.get("inference_options")
+        else (scp_result.control_param.get("inference_options") if same_method else None)
     )
     if selected_inference is None:
         selected_inference = _method_options(

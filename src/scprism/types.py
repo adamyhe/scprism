@@ -356,6 +356,8 @@ class SCPrism:
         optimization_options: Mapping[str, object] | None = None,
         em_result: EmbeddingResult | None = None,
         compute_elbo: bool | int = False,
+        compute_cv: bool = False,
+        cv_inference_options: Mapping[str, object] | None = None,
         method: str | None = None,
         backend: str | None = None,
         n_jobs: int = 1,
@@ -364,7 +366,9 @@ class SCPrism:
         """Learn shared malignant gene programs via conditional EM.
 
         Defaults to ``method="fixed_point"`` (deterministic constrained
-        fixed-point E-step); pass ``method="gibbs"`` (alias ``"bayesprism"``)
+        fixed-point E-step); pass ``compute_cv=True`` to estimate posterior
+        coefficients of variation (``omega_cv``) via a single post-convergence
+        conditional Gibbs pass, or ``method="gibbs"`` (alias ``"bayesprism"``)
         for BayesPrism-equivalent Monte Carlo EM.
         """
         from .embedding import learn_embedding
@@ -377,6 +381,8 @@ class SCPrism:
             optimization_options=optimization_options,
             em_result=em_result,
             compute_elbo=compute_elbo,
+            compute_cv=compute_cv,
+            cv_inference_options=cv_inference_options,
             method=method,
             backend=backend,
             n_jobs=n_jobs,
@@ -392,6 +398,8 @@ class SCPrism:
         nmf_control: NMFControl | None = None,
         em_result: EmbeddingResult | None = None,
         compute_elbo: bool | int = False,
+        compute_cv: bool = False,
+        cv_inference_options: Mapping[str, object] | None = None,
         method: str | None = None,
         backend: str | None = None,
         n_jobs: int = 1,
@@ -401,7 +409,9 @@ class SCPrism:
         """Initialize malignant programs with NMF and run conditional-EM embedding.
 
         Defaults to ``method="fixed_point"`` (deterministic constrained
-        fixed-point E-step); pass ``method="gibbs"`` (alias ``"bayesprism"``)
+        fixed-point E-step); pass ``compute_cv=True`` to estimate posterior
+        coefficients of variation (``omega_cv``) via a single post-convergence
+        conditional Gibbs pass, or ``method="gibbs"`` (alias ``"bayesprism"``)
         for BayesPrism-equivalent Monte Carlo EM.
         """
         from .embedding import learn_embedding_nmf
@@ -415,6 +425,8 @@ class SCPrism:
             nmf_control=nmf_control,
             em_result=em_result,
             compute_elbo=compute_elbo,
+            compute_cv=compute_cv,
+            cv_inference_options=cv_inference_options,
             method=method,
             backend=backend,
             n_jobs=n_jobs,
@@ -452,6 +464,7 @@ class EmbeddingResult:
     program_names: tuple[str, ...]
     env_cell_names: tuple[str, ...]
     control_param: dict[str, Any]
+    omega_cv: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if self.eta_prior.shape != self.eta.shape:
@@ -462,6 +475,10 @@ class EmbeddingResult:
         N, K_omega = self.omega.shape
         if K_omega != K:
             raise ValueError("omega columns must match eta rows")
+        if self.omega_cv is not None and self.omega_cv.shape != (N, K):
+            raise ValueError(
+                f"omega_cv shape {self.omega_cv.shape} inconsistent with omega {(N, K)}"
+            )
         if len(self.sample_names) != N:
             raise ValueError("sample_names length must match omega rows")
         if len(self.gene_names) != G:

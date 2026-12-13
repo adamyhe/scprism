@@ -434,6 +434,11 @@ Important result semantics:
 - Each row of `eta` sums to one.
 - `omega` is shaped `(samples, programs)`.
 - Each `omega` row sums to the inferred malignant fraction, not to one.
+- `omega_cv` (`(samples, programs)` or `None`) holds conditional posterior
+  coefficients of variation for `omega`. It is always populated for
+  `method="gibbs"`; for `method="fixed_point"`, pass `compute_cv=True` (and
+  optional `cv_inference_options`) to estimate `omega_cv` via a single
+  post-convergence conditional Gibbs pass on the converged programs `eta`.
 - `compute_elbo=True` records every cycle; a positive integer records at that
   interval.
 - `em_result` resumes from a previous embedding result while preserving its
@@ -484,6 +489,7 @@ from `posterior_initial_cell_type`.
 | `.obsm` | `scprism_theta_cv` | Matching coefficient of variation |
 | `.uns` | `scprism_initial_cell_type_Z` | Per-type samples-by-genes DataFrames |
 | `.obsm` | `scprism_embedding_omega` | Optional absolute tumor-program fractions |
+| `.obsm` | `scprism_embedding_omega_cv` | Optional tumor-program posterior CVs |
 | `.uns` | `scprism_embedding_eta` | Optional program-by-gene profiles |
 
 All scprism-owned metadata uses the `scprism_` prefix.
