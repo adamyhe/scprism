@@ -5,18 +5,20 @@
 [![CI](https://github.com/adamyhe/scprism/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adamyhe/scprism/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-`scprism` is a Python port of **BayesPrism** ([paper](https://www.nature.com/articles/s43018-022-00356-3) | [code](https://github.com/Danko-Lab/BayesPrism)) for Bayesian cell-type deconvolution and tumor-program embedding from bulk RNA-seq and scRNA-seq references. It also implements **InstaPrism** ([paper](https://academic.oup.com/bioinformatics/article/40/7/btae440/7708397) | [code](https://github.com/humengying0907/InstaPrism)) deterministic fixed-point deconvolution and adds optional **PyTorch / Triton** GPU acceleration.
+`scprism` is a Python port of **BayesPrism** ([paper](https://www.nature.com/articles/s43018-022-00356-3) | [code](https://github.com/Danko-Lab/BayesPrism)) and **InstaPrism** ([paper](https://academic.oup.com/bioinformatics/article/40/7/btae440/7708397) | [code](https://github.com/humengying0907/InstaPrism)) for Bayesian cell-type deconvolution, gene expression inference, and tumor-program embedding from bulk RNA-seq and scRNA-seq references, with **Numba** CPU and **PyTorch / Triton** GPU acceleration.
 
 ## Features
 
-- Full BayesPrism workflow via class methods on `Prism` (`Prism.from_counts()`, `Prism.from_adata()`, `prism.run()`) and `SCPrism` (`res.update_theta()`, `res.get_fraction()`, `res.get_exp()`, `res.rebuild_cell_type_z()`, `res.to_adata()`), plus scverse-style preprocessing helpers under `scprism.pp` (`cleanup_genes()`, `select_gene_type()`, `get_exp_stat()`, `select_marker()`).
-- Tumor-program embedding via conditional EM: `res.learn_embedding()` and `res.learn_embedding_nmf()`.
-- Two inference families across CPU and GPU:
+- Full BayesPrism/InstaPrism workflow via class methods on `Prism` (`Prism.from_counts()`, `Prism.from_adata()`, `prism.run()`) and `SCPrism` (`res.update_theta()`, `res.get_fraction()`, `res.get_exp()`, `res.rebuild_cell_type_z()`, `res.to_adata()`), plus scverse-style preprocessing helpers under `scprism.pp` (`cleanup_genes()`, `select_gene_type()`, `get_exp_stat()`, `select_marker()`).
+- **Constrained fixed-point tumor-program embedding** via conditional EM: `res.learn_embedding()` and `res.learn_embedding_nmf()` default to `method="fixed_point"`, a deterministic constrained fixed-point E-step (~55× faster on GPU than 20-cycle Gibbs MCEM, `r = 0.9999` on program weights and profiles); pass `method="gibbs"` for BayesPrism-equivalent Monte Carlo EM.
+- **Hybrid fast uncertainty (`compute_cv=True`)** across both deconvolution (`prism.run(method="instaprism", compute_cv=True)`) and tumor embedding (`res.learn_embedding(method="fixed_point", compute_cv=True)`): runs fast deterministic fixed-point inference to solve for the updated reference (`psi`) or programs (`eta`), then performs a single conditional Gibbs pass at convergence to recover posterior coefficients of variation (`theta_cv` or `omega_cv`) 7–15× faster than full Gibbs.
+- Unified CPU and GPU backends:
 
-| Method | Backends | Notes |
+| Mode | Backends | Notes |
 | --- | --- | --- |
-| `"bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Exact multinomial and optional `allocation_sampler="poisson"` Gibbs (fused Triton CUDA allocation + Dirichlet kernels on NVIDIA Volta+ GPUs) |
-| `"instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Deterministic fixed point matching R InstaPrism to ~1e-14 on CPU (BLAS GEMM / Numba CSR) + CUDA-graphed / factored Triton and MPS GPU |
+| `method="bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Full Gibbs sampling: exact multinomial or `allocation_sampler="poisson"` (fused SIMD-tiled Numba CPU kernels + fused Triton CUDA allocation & Dirichlet kernels on NVIDIA Volta+ GPUs) |
+| `method="instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Deterministic fixed point matching R InstaPrism to ~2.7e-14 on CPU (BLAS GEMM / Numba CSR) + CUDA-graphed / factored Triton and Apple MPS GPU |
+| `method="instaprism", compute_cv=True` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Hybrid mode: InstaPrism Stages 1–2 + single BayesPrism Gibbs final pass to emit posterior `theta_cv` |
 
 - Direct scverse / `AnnData` I/O (`Prism.from_adata()`, `res.to_adata()`) without requiring `anndata` or `scanpy` as dependencies.
 - Verified against R BayesPrism and R InstaPrism reference outputs.
@@ -75,16 +77,22 @@ prism = Prism.from_counts(
     outlier_cut=1.0,  # Disable bulk outlier filtering for this 4-gene example.
 )
 
-# BayesPrism Gibbs (exact multinomial):
-result = prism.run(
+# Fast deterministic InstaPrism (CPU or GPU via backend="torch"):
+result_fast = prism.run(method="instaprism", backend="numpy", n_jobs=4)
+
+# Hybrid mode: fast InstaPrism + single Gibbs final pass for posterior theta_cv:
+result_hybrid = prism.run(method="instaprism", backend="numpy", n_jobs=4, compute_cv=True)
+
+# Or full BayesPrism Gibbs (exact multinomial):
+result_gibbs = prism.run(
+    method="bayesprism",
+    backend="numpy",
     n_jobs=4,
     inference_options=dict(chain_length=500, burn_in=200, thinning=2, seed=1),
 )
 
-# Or fast deterministic InstaPrism (CPU or GPU via backend="torch"):
-result_fast = prism.run(method="instaprism", backend="numpy", n_jobs=4)
-
-theta = result.get_fraction(which_theta="final")
+theta = result_hybrid.get_fraction(which_theta="final")
+theta_cv = result_hybrid.posterior_theta_f.theta_cv
 ```
 
 ## Tutorials
@@ -96,7 +104,7 @@ theta = result.get_fraction(which_theta="final")
 
 - [Documentation index](docs/README.md)
 - [Public API and result objects](docs/api_reference.md) — inputs, option dicts, `Z` retention, result accessors, tumor embedding, and AnnData helpers
-- [Inference methods](docs/inference_methods.md) — BayesPrism Gibbs, Poisson Gibbs, InstaPrism, GPU/Triton support, and reproducibility
+- [Inference methods](docs/inference_methods.md) — BayesPrism Gibbs, Poisson Gibbs, InstaPrism, constrained fixed-point embedding, hybrid `compute_cv=True` uncertainty, GPU/Triton support, and reproducibility
 - [Testing and benchmarking](docs/testing_and_benchmarking.md) — test suites, R equivalence fixtures, benchmarks, and Torch install troubleshooting
 - [Changelog](CHANGELOG.md) — release history and notable changes
 - [Contributing](CONTRIBUTING.md) — source setup, CI workflows, and development guidelines

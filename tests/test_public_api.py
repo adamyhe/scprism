@@ -199,6 +199,58 @@ def test_prism_and_scprism_method_workflow():
     assert isinstance(res_updated, SCPrism)
     assert res_updated.get_fraction().shape == (3, 3)
 
+    # Hybrid workflow: InstaPrism initial + reference update -> BayesPrism final Gibbs pass
+    res_hybrid = res.update_theta(
+        method="bayesprism",
+        inference_options={"chain_length": 20, "burn_in": 8, "thinning": 2, "seed": 7},
+        optimization_options={"max_iter": 20},
+    )
+    assert res_hybrid.control_param["method_used"] == "bayesprism"
+    assert res_hybrid.control_param["backend_requested"] == "numpy"
+    assert res_hybrid.control_param["backend_used"] == "NumpyGibbsBackend"
+    assert res_hybrid.posterior_theta_f is not None
+    assert np.isfinite(res_hybrid.posterior_theta_f.theta_cv).all()
+
+    # Cross-method update_theta with inference_options=None must not leak InstaPrism options
+    res_hybrid_default = res.update_theta(
+        method="bayesprism",
+        optimization_options={"max_iter": 20},
+    )
+    assert res_hybrid_default.control_param["method_used"] == "bayesprism"
+    assert res_hybrid_default.posterior_theta_f is not None
+    assert np.isfinite(res_hybrid_default.posterior_theta_f.theta_cv).all()
+
+    # Hybrid shortcut directly on Prism.run(..., method="instaprism", compute_cv=True)
+    res_shortcut = prism.run(
+        method="instaprism",
+        backend="numpy",
+        inference_options={"max_iter": 25},
+        optimization_options={"max_iter": 20},
+        compute_cv=True,
+        cv_inference_options={"chain_length": 20, "burn_in": 8, "thinning": 2, "seed": 7},
+    )
+    assert res_shortcut.control_param["method_used"] == "instaprism"
+    assert res_shortcut.control_param["compute_cv"] is True
+    assert res_shortcut.control_param["final_method_used"] == "bayesprism"
+    assert res_shortcut.control_param["final_backend_used"] == "NumpyGibbsBackend"
+    assert res_shortcut.posterior_theta_f is not None
+    assert np.isfinite(res_shortcut.posterior_theta_f.theta_cv).all()
+    np.testing.assert_allclose(
+        res_shortcut.posterior_theta_f.theta,
+        res_hybrid.posterior_theta_f.theta,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        res_shortcut.posterior_theta_f.theta_cv,
+        res_hybrid.posterior_theta_f.theta_cv,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    with pytest.raises(ValueError, match="update_gibbs=True"):
+        prism.run(method="instaprism", backend="numpy", update_gibbs=False, compute_cv=True)
+
     eta_prior = np.array(
         [
             [0.5, 0.05, 0.05, 0.05, 0.3, 0.05],
@@ -209,7 +261,7 @@ def test_prism_and_scprism_method_workflow():
     emb = res.learn_embedding(
         eta_prior=eta_prior,
         cycle=2,
-        method="instaprism",
+        method="fixed_point",
         backend="numpy",
         inference_options={"max_iter": 15},
         optimization_options={"max_iter": 20},
@@ -222,7 +274,7 @@ def test_prism_and_scprism_method_workflow():
         n_programs=2,
         cycle=2,
         nmf_control=NMFControl(nrun=2, seed=0, max_iter=50),
-        method="instaprism",
+        method="fixed_point",
         backend="numpy",
         inference_options={"max_iter": 15},
         optimization_options={"max_iter": 20},

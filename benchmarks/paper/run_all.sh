@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Portable runner for the scprism technical-note benchmark suite (B1-B5 + R).
+# Portable runner for the scprism technical-note benchmark suite (B1-B6 + R).
 #
 # Works on both a local workstation (e.g. Ryzen + RTX 5080) and an external
 # Linux/HPC server (e.g. multi-core CPU + A100/H100 + R BayesPrism/InstaPrism).
@@ -130,6 +130,13 @@ fi
   --preset "${PY_PRESET}" \
   --out-dir "${OUT_DIR}" \
   --n-jobs "${N_JOBS}"
+
+"${PYTHON_BIN}" -m benchmarks.paper.bench_hybrid_cv \
+  --preset "${PY_PRESET}" \
+  --data-dir "${DATA_DIR}" \
+  --out-dir "${OUT_DIR}" \
+  --n-jobs "${N_JOBS}" \
+  --repeats "${REPEATS}"
 
 if command -v Rscript >/dev/null 2>&1; then
   R_EXTRA=()

@@ -230,6 +230,8 @@ def run_embedding_benchmarks(
                 control = {**base_control, "allocation_sampler": variant}
             api_backend = f"torch_{spec.device}" if spec.backend.startswith("torch") else "numpy"
 
+            emb_method = "fixed_point" if spec.method == "instaprism" else "gibbs"
+
             def _run() -> EmbeddingResult:
                 return learn_embedding(
                     scp_result,
@@ -238,7 +240,7 @@ def run_embedding_benchmarks(
                     inference_options=control,
                     optimization_options=optimization_options,
                     compute_elbo=compute_elbo,
-                    method=spec.method,
+                    method=emb_method,
                     backend=api_backend,
                     n_jobs=config.sample_n_jobs,
                     progress=progress,

@@ -144,7 +144,7 @@ Pre-generated fixtures are also available from Zenodo:
 `tests/test_instaprism_equivalence.py` compares the Python `InstaPrismBackend`
 against real R InstaPrism output. Because InstaPrism is deterministic, both
 the fast (5-sample) and full (169-sample) tiers use a tight `atol=1e-6`
-(observed agreement is ~1e-13 on float64 CPU):
+(observed agreement is ~2.7e-14 on float64 CPU):
 
 ```bash
 Rscript tests/fixtures/generate_instaprism_fixtures.R
@@ -162,7 +162,7 @@ uv run pytest tests/test_instaprism_equivalence.py -m fullequiv        # full ti
 | `benchmark_tumor_embedding.py` | Conditional-EM speed plus `eta`/`omega` drift against NumPy exact Gibbs |
 | `benchmark_tumor_final_theta.py` | Batched tumor final-theta pass vs per-sample loop (and Triton gate) |
 | `benchmark_embedding_roundtrip.py` | Embedding EM loop per-cycle M-step round-trip cost |
-| `paper/run_all.sh` | Portable technical-note suite (B1–B5): TCGA-GBM parity/runtime, cohort/sparse scaling, ablations, embedding, ground truth |
+| `paper/run_all.sh` | Portable technical-note suite (B1–B6): TCGA-GBM parity/runtime, cohort/sparse scaling, ablations, embedding, ground truth, hybrid `compute_cv` |
 
 ## Backend runtime benchmarks
 

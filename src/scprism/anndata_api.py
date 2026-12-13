@@ -220,6 +220,12 @@ def scprism_to_adata(
             index=embedding_result.sample_names,
             columns=embedding_result.program_names,
         )
+        if embedding_result.omega_cv is not None:
+            out.obsm["scprism_embedding_omega_cv"] = pd.DataFrame(
+                embedding_result.omega_cv,
+                index=embedding_result.sample_names,
+                columns=embedding_result.program_names,
+            )
         out.uns["scprism_embedding_eta"] = pd.DataFrame(
             embedding_result.eta,
             index=embedding_result.program_names,

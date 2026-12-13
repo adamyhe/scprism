@@ -119,6 +119,8 @@ def _time_cycles(
 ) -> float:
     from scprism.embedding import learn_embedding
 
+    emb_method = "fixed_point" if method == "instaprism" else method
+
     def run(c: int):
         return learn_embedding(
             scp_result,
@@ -126,7 +128,7 @@ def _time_cycles(
             cycle=c,
             inference_options=control,
             optimization_options=optimization_options,
-            method=method,
+            method=emb_method,
             backend=api_backend,
             n_jobs=n_jobs,
             progress=False,

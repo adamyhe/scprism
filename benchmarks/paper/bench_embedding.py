@@ -142,10 +142,10 @@ def main(argv: list[str] | None = None) -> int:
     tumor_mass = scp.posterior_theta_f.theta[:, tumor_idx]
 
     configs: list[tuple[str, str, str, dict[str, Any] | None, int, bool, int]] = [
-        ("instaprism_cpu_1t", "instaprism", "numpy", None, 1, False, repeats),
+        ("instaprism_cpu_1t", "fixed_point", "numpy", None, 1, False, repeats),
         (
             f"instaprism_cpu_{args.n_jobs}t",
-            "instaprism",
+            "fixed_point",
             "numpy",
             None,
             args.n_jobs,
@@ -156,10 +156,10 @@ def main(argv: list[str] | None = None) -> int:
     if meta["cuda_available"]:
         configs.extend(
             [
-                ("instaprism_cuda", "instaprism", "torch_cuda", None, args.n_jobs, False, repeats),
+                ("instaprism_cuda", "fixed_point", "torch_cuda", None, args.n_jobs, False, repeats),
                 (
                     "bayesprism_exact_cuda_triton",
-                    "bayesprism",
+                    "gibbs",
                     "torch_cuda",
                     dict(gibbs_ctrl, allocation_sampler="exact"),
                     args.n_jobs,
@@ -168,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 (
                     "bayesprism_poisson_cuda",
-                    "bayesprism",
+                    "gibbs",
                     "torch_cuda",
                     dict(gibbs_ctrl, allocation_sampler="poisson"),
                     args.n_jobs,
@@ -179,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif meta["mps_available"]:
         configs.append(
-            ("instaprism_mps", "instaprism", "torch_mps", None, args.n_jobs, False, repeats)
+            ("instaprism_mps", "fixed_point", "torch_mps", None, args.n_jobs, False, repeats)
         )
 
     rows: list[dict[str, Any]] = []

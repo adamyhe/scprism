@@ -4,15 +4,17 @@ message: >-
   InstaPrism papers whose methods it implements.
 type: software
 title: scprism
-version: 0.1.1
+version: 0.2.0
 abstract: >-
   scprism is a scalable, GPU-accelerated Python package for Bayesian cell type
-  and gene expression deconvolution from bulk RNA-seq and single-cell RNA-seq
-  references. It unifies BayesPrism Gibbs sampling (exact-multinomial and
-  independent-Poisson allocation modes with fused Triton CUDA allocation and
-  Dirichlet kernels) and InstaPrism deterministic fixed-point inference, with
-  Numba-accelerated CPU paths, PyTorch GPU acceleration, and direct scverse
-  AnnData I/O.
+  and gene expression deconvolution and tumor-program embedding from bulk
+  RNA-seq and single-cell RNA-seq references. It unifies BayesPrism Gibbs
+  sampling (fused SIMD-tiled Numba CPU kernels and fused Triton CUDA allocation
+  and Dirichlet kernels for exact-multinomial and independent-Poisson modes),
+  InstaPrism deterministic fixed-point inference, a constrained fixed-point
+  conditional-EM solver for tumor-program embedding, and hybrid fixed-point plus
+  single-pass Gibbs uncertainty estimation (`compute_cv=True`), with direct
+  scverse AnnData I/O.
 license: GPL-3.0-or-later
 repository-code: https://github.com/adamyhe/scprism
 url: https://github.com/adamyhe/scprism

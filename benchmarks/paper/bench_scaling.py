@@ -151,7 +151,7 @@ def _bench_cohort_scaling(
                 "bayesprism",
                 "torch_cuda",
                 dict(gibbs_ctrl, allocation_sampler="exact"),
-                1000 if not quick else max(n_list),
+                max(n_list),
             )
         )
         modes.append(
@@ -160,7 +160,7 @@ def _bench_cohort_scaling(
                 "bayesprism",
                 "torch_cuda",
                 dict(gibbs_ctrl, allocation_sampler="poisson"),
-                500 if not quick else max(n_list),
+                max(n_list),
             )
         )
     elif has_mps:
@@ -334,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
 
     meta = collect_system_metadata(probe_torch=True)
     quick = args.preset == "quick"
-    n_list = [10, 50, 169] if quick else [10, 50, 169, 500, 1000, 2500, 5000]
+    n_list = [50, 169] if quick else [50, 169, 500, 1000, 2500, 5000]
     m_list = [1_000, 10_000] if quick else [1_000, 10_000, 50_000, 100_000, 250_000]
 
     cohort_rows = _bench_cohort_scaling(

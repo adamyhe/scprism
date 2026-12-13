@@ -19,11 +19,21 @@ from scipy.special import gammaln
 
 from .. import progress as progress_mod
 from .conditional import sample_joint_conditional_gibbs
+from .numba_gibbs import (
+    run_joint_conditional_numba,
+    run_joint_conditional_stats_numba,
+    run_joint_merged_numba,
+    run_joint_numba,
+    run_theta_only_numba,
+    run_theta_only_tumor_numba,
+)
 from .protocol import (
     InferenceOptions,
     NormalizedInferenceOptions,
     SamplerBackend,
     SamplerResult,
+    dense_chunk_bounds,
+    dense_rows,
     normalize_gibbs_options,
 )
 
@@ -176,14 +186,39 @@ def _sample_theta_inner(
     )
 
 
-class NumpyGibbsBackend:
-    """Reference Gibbs backend implemented with NumPy random generators.
+def _numba_kwargs(options: NormalizedInferenceOptions) -> dict[str, object]:
+    seed_val = options["seed"]
+    return {
+        "chain_length": int(options["chain_length"]),  # type: ignore[arg-type]
+        "burn_in": int(options["burn_in"]),  # type: ignore[arg-type]
+        "thinning": int(options["thinning"]),  # type: ignore[arg-type]
+        "alpha": float(options["alpha"]),  # type: ignore[arg-type]
+        "use_poisson": str(options["allocation_sampler"]) == "poisson",
+        "seed": None if seed_val is None else int(seed_val),  # type: ignore[arg-type]
+    }
 
-    This is the default backend because it is simple, dependency-light, and
-    closest to the BayesPrism Gibbs target.  It favors clarity and equivalence
-    over throughput; InstaPrism and Torch backends are the preferred speed
-    paths.
+
+class NumpyGibbsBackend:
+    """CPU Gibbs backend powered by fused SIMD-tiled Numba kernels.
+
+    By default (``use_numba=True``) all Gibbs modes dispatch to the fused
+    Numba kernels in :mod:`scprism.sampler.numba_gibbs`, which avoid
+    per-iteration ``(N, G, K)`` temporaries, parallelize across samples with
+    ``numba.prange``, and support merged cell-type ``Z`` accumulation and
+    batched tumor/conditional passes. Pass ``use_numba=False`` to run the
+    pure-NumPy reference implementation instead.
     """
+
+    def __init__(self, *, use_numba: bool = True) -> None:
+        self._use_numba = bool(use_numba)
+
+    @property
+    def uses_numba(self) -> bool:
+        return self._use_numba
+
+    @property
+    def supports_merged_joint(self) -> bool:
+        return self._use_numba
 
     def normalize_options(self, options: InferenceOptions | None) -> NormalizedInferenceOptions:
         return normalize_gibbs_options(options, backend_name=type(self).__name__)
@@ -200,6 +235,15 @@ class NumpyGibbsBackend:
         options: InferenceOptions,
     ) -> SamplerResult:
         normalized = self.normalize_options(options)
+        if self._use_numba:
+            X_2d = np.asarray(X_n, dtype=np.float64)[np.newaxis, :]
+            Z, theta, theta_cv, elbo = run_joint_numba(
+                X_2d,
+                phi,
+                n_jobs=1,
+                **_numba_kwargs(normalized),  # type: ignore[arg-type]
+            )
+            return SamplerResult(Z=Z[0], theta=theta[0], theta_cv=theta_cv[0], elbo_constant=elbo)
         return _sample_joint_inner(X_n, phi, normalized, self._make_rng(normalized, 0))
 
     def sample_theta_only(
@@ -209,6 +253,21 @@ class NumpyGibbsBackend:
         options: InferenceOptions,
     ) -> SamplerResult:
         normalized = self.normalize_options(options)
+        if self._use_numba:
+            X_2d = np.asarray(X_n, dtype=np.float64)[np.newaxis, :]
+            theta, theta_cv = run_theta_only_numba(
+                X_2d,
+                phi,
+                n_jobs=1,
+                **_numba_kwargs(normalized),  # type: ignore[arg-type]
+            )
+            K, G = phi.shape
+            return SamplerResult(
+                Z=np.zeros((G, K), dtype=np.float64),
+                theta=theta[0],
+                theta_cv=theta_cv[0],
+                elbo_constant=0.0,
+            )
         return _sample_theta_inner(X_n, phi, normalized, self._make_rng(normalized, 0))
 
     def sample_joint_conditional(
@@ -220,6 +279,18 @@ class NumpyGibbsBackend:
         fixed_mask: np.ndarray,
     ) -> SamplerResult:
         normalized = self.normalize_options(options)
+        if self._use_numba:
+            X_2d = np.asarray(X_n, dtype=np.float64)[np.newaxis, :]
+            tf_2d = np.asarray(theta_fixed, dtype=np.float64)[np.newaxis, :]
+            Z, theta, theta_cv, elbo = run_joint_conditional_numba(
+                X_2d,
+                phi,
+                tf_2d,
+                fixed_mask,
+                n_jobs=1,
+                **_numba_kwargs(normalized),  # type: ignore[arg-type]
+            )
+            return SamplerResult(Z=Z[0], theta=theta[0], theta_cv=theta_cv[0], elbo_constant=elbo)
         return sample_joint_conditional_gibbs(
             X_n, phi, normalized, theta_fixed, fixed_mask, self._make_rng(normalized, 0)
         )
@@ -235,10 +306,39 @@ class NumpyGibbsBackend:
         progress: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         normalized = self.normalize_options(options)
+        if self._use_numba:
+            kw = _numba_kwargs(normalized)
+            bounds = dense_chunk_bounds(X, itemsize=8)
+            Z_parts: list[np.ndarray] = []
+            th_parts: list[np.ndarray] = []
+            cv_parts: list[np.ndarray] = []
+            for start, end in progress_mod.iter_progress(
+                bounds, enabled=progress, total=len(bounds), desc="conditional Gibbs"
+            ):
+                Z_c, th_c, cv_c, _ = run_joint_conditional_numba(
+                    dense_rows(X, start, end),
+                    phi,
+                    theta_fixed[start:end],
+                    fixed_mask,
+                    n_jobs=n_jobs,
+                    sample_offset=start,
+                    **kw,  # type: ignore[arg-type]
+                )
+                Z_parts.append(Z_c)
+                th_parts.append(th_c)
+                cv_parts.append(cv_c)
+            if len(Z_parts) == 1:
+                return Z_parts[0], th_parts[0], cv_parts[0], 0.0
+            return (
+                np.concatenate(Z_parts, axis=0),
+                np.concatenate(th_parts, axis=0),
+                np.concatenate(cv_parts, axis=0),
+                0.0,
+            )
 
         def _run_one(n: int) -> SamplerResult:
             return sample_joint_conditional_gibbs(
-                X[n],
+                dense_rows(X, n, n + 1)[0],
                 phi,
                 normalized,
                 theta_fixed[n],
@@ -262,6 +362,59 @@ class NumpyGibbsBackend:
             float(sum(r.elbo_constant for r in results)),
         )
 
+    def run_all_joint_conditional_stats(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        theta_fixed: np.ndarray,
+        fixed_mask: np.ndarray,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Conditional Gibbs returning reduced ``Z_gt`` ``(G, K)`` without ``(N, G, K)``."""
+        normalized = self.normalize_options(options)
+        if not self._use_numba:
+            Z, theta, theta_cv, elbo = self.run_all_joint_conditional(
+                X,
+                phi,
+                normalized,
+                theta_fixed,
+                fixed_mask,
+                n_jobs=n_jobs,
+                progress=progress,
+            )
+            return Z.sum(axis=0), theta, theta_cv, elbo
+        kw = _numba_kwargs(normalized)
+        bounds = dense_chunk_bounds(X, itemsize=8)
+        Z_gt_acc: np.ndarray | None = None
+        th_parts: list[np.ndarray] = []
+        cv_parts: list[np.ndarray] = []
+        for start, end in progress_mod.iter_progress(
+            bounds, enabled=progress, total=len(bounds), desc="conditional Gibbs"
+        ):
+            Z_gt_c, th_c, cv_c, _ = run_joint_conditional_stats_numba(
+                dense_rows(X, start, end),
+                phi,
+                theta_fixed[start:end],
+                fixed_mask,
+                n_jobs=n_jobs,
+                sample_offset=start,
+                **kw,  # type: ignore[arg-type]
+            )
+            Z_gt_acc = Z_gt_c if Z_gt_acc is None else Z_gt_acc + Z_gt_c
+            th_parts.append(th_c)
+            cv_parts.append(cv_c)
+        assert Z_gt_acc is not None
+        if len(th_parts) == 1:
+            return Z_gt_acc, th_parts[0], cv_parts[0], 0.0
+        return (
+            Z_gt_acc,
+            np.concatenate(th_parts, axis=0),
+            np.concatenate(cv_parts, axis=0),
+            0.0,
+        )
+
     def run_all_joint(
         self,
         X: np.ndarray,
@@ -271,10 +424,40 @@ class NumpyGibbsBackend:
         progress: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         normalized = self.normalize_options(options)
+        if self._use_numba:
+            kw = _numba_kwargs(normalized)
+            bounds = dense_chunk_bounds(X, itemsize=8)
+            Z_parts: list[np.ndarray] = []
+            th_parts: list[np.ndarray] = []
+            cv_parts: list[np.ndarray] = []
+            for start, end in progress_mod.iter_progress(
+                bounds, enabled=progress, total=len(bounds), desc="Gibbs samples"
+            ):
+                Z_c, th_c, cv_c, _ = run_joint_numba(
+                    dense_rows(X, start, end),
+                    phi,
+                    n_jobs=n_jobs,
+                    sample_offset=start,
+                    **kw,  # type: ignore[arg-type]
+                )
+                Z_parts.append(Z_c)
+                th_parts.append(th_c)
+                cv_parts.append(cv_c)
+            if len(Z_parts) == 1:
+                return Z_parts[0], th_parts[0], cv_parts[0], 0.0
+            return (
+                np.concatenate(Z_parts, axis=0),
+                np.concatenate(th_parts, axis=0),
+                np.concatenate(cv_parts, axis=0),
+                0.0,
+            )
+
         N = X.shape[0]
 
         def _run_one(n: int) -> SamplerResult:
-            return _sample_joint_inner(X[n], phi, normalized, self._make_rng(normalized, n))
+            return _sample_joint_inner(
+                dense_rows(X, n, n + 1)[0], phi, normalized, self._make_rng(normalized, n)
+            )
 
         results: list[SamplerResult] = Parallel(n_jobs=n_jobs, backend="loky")(
             delayed(_run_one)(n)
@@ -290,6 +473,51 @@ class NumpyGibbsBackend:
 
         return Z_NGK, theta_NK, theta_cv_NK, elbo
 
+    def run_all_joint_merged(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        state_to_type: np.ndarray,
+        n_types: int,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Joint Gibbs accumulating cell-type ``Z`` ``(N, G, n_types)`` directly."""
+        if not self._use_numba:
+            raise RuntimeError(
+                "run_all_joint_merged is only supported when NumpyGibbsBackend(use_numba=True)"
+            )
+        normalized = self.normalize_options(options)
+        kw = _numba_kwargs(normalized)
+        bounds = dense_chunk_bounds(X, itemsize=8)
+        Z_parts: list[np.ndarray] = []
+        th_parts: list[np.ndarray] = []
+        cv_parts: list[np.ndarray] = []
+        for start, end in progress_mod.iter_progress(
+            bounds, enabled=progress, total=len(bounds), desc="Gibbs samples"
+        ):
+            Z_c, th_c, cv_c, _ = run_joint_merged_numba(
+                dense_rows(X, start, end),
+                phi,
+                state_to_type,
+                n_types,
+                n_jobs=n_jobs,
+                sample_offset=start,
+                **kw,  # type: ignore[arg-type]
+            )
+            Z_parts.append(Z_c)
+            th_parts.append(th_c)
+            cv_parts.append(cv_c)
+        if len(Z_parts) == 1:
+            return Z_parts[0], th_parts[0], cv_parts[0], 0.0
+        return (
+            np.concatenate(Z_parts, axis=0),
+            np.concatenate(th_parts, axis=0),
+            np.concatenate(cv_parts, axis=0),
+            0.0,
+        )
+
     def run_all_theta_only(
         self,
         X: np.ndarray,
@@ -299,10 +527,33 @@ class NumpyGibbsBackend:
         progress: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         normalized = self.normalize_options(options)
+        if self._use_numba:
+            kw = _numba_kwargs(normalized)
+            bounds = dense_chunk_bounds(X, itemsize=8)
+            th_parts: list[np.ndarray] = []
+            cv_parts: list[np.ndarray] = []
+            for start, end in progress_mod.iter_progress(
+                bounds, enabled=progress, total=len(bounds), desc="theta samples"
+            ):
+                th_c, cv_c = run_theta_only_numba(
+                    dense_rows(X, start, end),
+                    phi,
+                    n_jobs=n_jobs,
+                    sample_offset=start,
+                    **kw,  # type: ignore[arg-type]
+                )
+                th_parts.append(th_c)
+                cv_parts.append(cv_c)
+            if len(th_parts) == 1:
+                return th_parts[0], cv_parts[0]
+            return np.concatenate(th_parts, axis=0), np.concatenate(cv_parts, axis=0)
+
         N = X.shape[0]
 
         def _run_one(n: int) -> SamplerResult:
-            return _sample_theta_inner(X[n], phi, normalized, self._make_rng(normalized, n))
+            return _sample_theta_inner(
+                dense_rows(X, n, n + 1)[0], phi, normalized, self._make_rng(normalized, n)
+            )
 
         results: list[SamplerResult] = Parallel(n_jobs=n_jobs, backend="loky")(
             delayed(_run_one)(n)
@@ -314,6 +565,57 @@ class NumpyGibbsBackend:
         theta_NK = np.stack([r.theta for r in results])
         theta_cv_NK = np.stack([r.theta_cv for r in results])
         return theta_NK, theta_cv_NK
+
+    def run_all_theta_only_tumor(
+        self,
+        mixture: np.ndarray,
+        psi_mal: np.ndarray,
+        psi_env: np.ndarray,
+        options: InferenceOptions,
+        n_jobs: int = 1,
+        progress: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Batched tumor-mode final theta pass for ``[psi_mal[n]; psi_env]``."""
+        normalized = self.normalize_options(options)
+        if self._use_numba:
+            kw = _numba_kwargs(normalized)
+            bounds = dense_chunk_bounds(mixture, itemsize=8)
+            th_parts: list[np.ndarray] = []
+            cv_parts: list[np.ndarray] = []
+            for start, end in progress_mod.iter_progress(
+                bounds, enabled=progress, total=len(bounds), desc="tumor theta samples"
+            ):
+                th_c, cv_c = run_theta_only_tumor_numba(
+                    dense_rows(mixture, start, end),
+                    psi_mal[start:end],
+                    psi_env,
+                    n_jobs=n_jobs,
+                    sample_offset=start,
+                    **kw,  # type: ignore[arg-type]
+                )
+                th_parts.append(th_c)
+                cv_parts.append(cv_c)
+            if len(th_parts) == 1:
+                return th_parts[0], cv_parts[0]
+            return np.concatenate(th_parts, axis=0), np.concatenate(cv_parts, axis=0)
+
+        N = mixture.shape[0]
+
+        def _run_one(n: int) -> SamplerResult:
+            phi_n = np.vstack([psi_mal[n], psi_env])
+            nonzero = phi_n.max(axis=0) > 0
+            row_n = dense_rows(mixture, n, n + 1)[0]
+            return _sample_theta_inner(
+                row_n[nonzero], phi_n[:, nonzero], normalized, self._make_rng(normalized, n)
+            )
+
+        results: list[SamplerResult] = Parallel(n_jobs=n_jobs, backend="loky")(
+            delayed(_run_one)(n)
+            for n in progress_mod.iter_progress(
+                range(N), enabled=progress, total=N, desc="tumor theta samples"
+            )
+        )
+        return np.stack([r.theta for r in results]), np.stack([r.theta_cv for r in results])
 
 
 assert isinstance(NumpyGibbsBackend(), SamplerBackend)

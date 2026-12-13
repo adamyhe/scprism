@@ -229,6 +229,7 @@ class TestScprismToAdata:
             eta_prior=np.array([[0.6, 0.2, 0.2], [0.2, 0.6, 0.2]]),
             eta=np.array([[0.5, 0.3, 0.2], [0.2, 0.5, 0.3]]),
             omega=np.array([[0.2, 0.3], [0.4, 0.1]]),
+            omega_cv=np.array([[0.05, 0.04], [0.03, 0.08]]),
             elbo=np.array([1.0, 2.0]),
             sample_names=("s1", "s2"),
             gene_names=("g1", "g2", "g3"),
@@ -238,6 +239,11 @@ class TestScprismToAdata:
         )
         out = scprism_to_adata(scp_result, adata, embedding_result=embedding)
         assert list(out.obsm["scprism_embedding_omega"].columns) == ["program-1", "program-2"]
+        assert list(out.obsm["scprism_embedding_omega_cv"].columns) == ["program-1", "program-2"]
+        np.testing.assert_allclose(
+            out.obsm["scprism_embedding_omega_cv"].to_numpy(),
+            embedding.omega_cv,
+        )
         assert list(out.uns["scprism_embedding_eta"].columns) == ["g1", "g2", "g3"]
         assert out.uns["scprism_embedding_program_names"] == ["program-1", "program-2"]
         np.testing.assert_allclose(out.uns["scprism_embedding_elbo"], [1.0, 2.0])

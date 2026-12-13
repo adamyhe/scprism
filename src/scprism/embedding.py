@@ -79,14 +79,35 @@ def _theta_env_from_result(theta_f: ThetaPost, reference: RefTumor) -> np.ndarra
     return theta_env
 
 
+_EMBEDDING_METHOD_MAP: dict[str, tuple[str, str]] = {
+    "fixed_point": ("fixed_point", "instaprism"),
+    "gibbs": ("gibbs", "bayesprism"),
+    "bayesprism": ("gibbs", "bayesprism"),
+}
+
+
+def _normalize_embedding_method(method: str | None) -> tuple[str, str]:
+    """Return ``(canonical_method, internal_backend_method)`` for ``learn_embedding``."""
+    if method is None:
+        return "fixed_point", "instaprism"
+    key = method.strip().lower()
+    if key not in _EMBEDDING_METHOD_MAP:
+        raise ValueError(
+            f"method must be one of 'fixed_point', 'gibbs' (alias 'bayesprism'), got {method!r}"
+        )
+    return _EMBEDDING_METHOD_MAP[key]
+
+
 def _resolve_options(
     scp_result: SCPrism,
     backend: SamplerBackend,
     inference_options: Mapping[str, object] | None,
     optimization_options: Mapping[str, object] | None,
     n_jobs: int,
+    *,
+    reuse_stored_inference: bool,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    previous = scp_result.control_param.get("inference_options")
+    previous = scp_result.control_param.get("inference_options") if reuse_stored_inference else None
     selected = inference_options if inference_options is not None else previous
     normalized_inference = _normalize_backend_options(backend, selected)
     previous_opt = scp_result.control_param.get("optimization_options")
@@ -181,12 +202,23 @@ def learn_embedding(
     optimization_options: Mapping[str, object] | None = None,
     em_result: EmbeddingResult | None = None,
     compute_elbo: bool | int = False,
+    compute_cv: bool = False,
+    cv_inference_options: Mapping[str, object] | None = None,
     method: str | None = None,
     backend: str | None = None,
     n_jobs: int = 1,
     progress: bool = False,
 ) -> EmbeddingResult:
     """Learn malignant tumor programs by conditional EM.
+
+    Defaults to ``method="fixed_point"`` (deterministic constrained fixed-point
+    E-step holding non-malignant fractions fixed and redistributing each
+    sample's residual tumor mass across malignant programs); pass
+    ``compute_cv=True`` to compute posterior coefficients of variation
+    (``omega_cv``) via a single post-convergence conditional Gibbs pass on the
+    converged programs ``eta``, or ``method="gibbs"`` (alias ``"bayesprism"``)
+    for BayesPrism-equivalent Monte Carlo EM conditional Gibbs sampling (which
+    always populates ``omega_cv``).
 
     ``omega`` in the returned result contains absolute malignant-program
     fractions; each row sums to the inferred tumor mass, not to one.
@@ -199,20 +231,25 @@ def learn_embedding(
     if cycle <= 0:
         raise ValueError("cycle must be positive")
     reference, theta_f = _require_tumor_result(scp_result)
-    explicit_inference_selector = method is not None or backend is not None
-    if method is None and backend is None:
+    canonical_method, internal_method = _normalize_embedding_method(method)
+    if backend is None:
         stored_backend = scp_result.control_param.get("backend_requested")
-        stored_method = scp_result.control_param.get("method_requested")
         if (
-            isinstance(stored_method, str)
-            and stored_method in _METHOD_BACKEND_LOADERS
-            and isinstance(stored_backend, str)
+            isinstance(stored_backend, str)
+            and stored_backend.strip().lower() in _METHOD_BACKEND_LOADERS[internal_method]
         ):
-            method = stored_method
             backend = stored_backend
-    backend_resolution = _resolve_method_backend(method, backend)
+    backend_resolution = _resolve_method_backend(internal_method, backend)
     backend_obj = backend_resolution.backend
-    if inference_options is None and explicit_inference_selector:
+    stored_method_used = scp_result.control_param.get(
+        "method_used"
+    ) or scp_result.control_param.get("method_requested")
+    stored_backend_used = scp_result.control_param.get("backend_used")
+    same_backend = (
+        stored_backend_used is None or stored_backend_used == backend_resolution.backend_used
+    )
+    same_internal_method = stored_method_used == backend_resolution.method_used and same_backend
+    if inference_options is None and not same_internal_method:
         inference_options = (
             _method_options(
                 backend_resolution.method_used,
@@ -227,6 +264,7 @@ def learn_embedding(
         inference_options,
         optimization_options,
         n_jobs,
+        reuse_stored_inference=same_internal_method,
     )
 
     if em_result is not None:
@@ -304,27 +342,77 @@ def learn_embedding(
 
     if last_joint is None:  # pragma: no cover - guarded by cycle validation
         raise RuntimeError("embedding EM produced no E-step result")
-    omega = last_joint.theta[:, : eta_post.shape[0]]
+    omega = last_joint.theta[:, :K_tumor]
+    omega_cv: np.ndarray | None = None
+    cv_backend_used: str | None = None
+    cv_options_used: dict[str, object] | None = None
+
+    effective_method_used = "gibbs" if backend_resolution.fallback else canonical_method
+    if effective_method_used == "gibbs" and cv_inference_options is None:
+        omega_cv = last_joint.theta_cv[:, :K_tumor]
+    elif compute_cv or cv_inference_options is not None:
+        cv_backend_req = (
+            backend_resolution.backend_requested
+            if backend_resolution.backend_requested in _METHOD_BACKEND_LOADERS["bayesprism"]
+            else "numpy"
+        )
+        cv_resolution = _resolve_method_backend("bayesprism", cv_backend_req)
+        cv_backend_obj = cv_resolution.backend
+        if cv_inference_options is not None:
+            selected_cv_opts: Mapping[str, object] | None = cv_inference_options
+        elif stored_method_used == "bayesprism" and (
+            stored_backend_used is None or stored_backend_used == cv_resolution.backend_used
+        ):
+            selected_cv_opts = scp_result.control_param.get("inference_options")
+        else:
+            selected_cv_opts = _method_options("bayesprism", None, K_total)
+        cv_options_used = _normalize_backend_options(cv_backend_obj, selected_cv_opts)
+        cv_joint = _run_embedding_e_step(
+            X=scp_result.prism.mixture,
+            eta=eta_post,
+            psi_env=reference.psi_env,
+            theta_fixed=theta_fixed,
+            fixed_mask=fixed_mask,
+            sample_names=scp_result.prism.sample_names,
+            gene_names=reference.gene_names,
+            program_names=program_names,
+            env_cell_names=reference.cell_names,
+            inference_options=cv_options_used,
+            backend=cv_backend_obj,
+            n_jobs=n_jobs,
+            progress=progress,
+        )
+        omega_cv = cv_joint.theta_cv[:, :K_tumor]
+        cv_backend_used = cv_resolution.backend_used
+
+    ctrl: dict[str, Any] = {
+        "inference_options": dict(normalized_inference),
+        "optimization_options": dict(normalized_optimization),
+        "method_requested": canonical_method,
+        "method_used": effective_method_used,
+        "backend_requested": backend_resolution.backend_requested,
+        "backend_used": backend_resolution.backend_used,
+        "backend_fallback": backend_resolution.fallback,
+        "backend_uses_triton": bool(getattr(backend_resolution.backend, "uses_triton", False)),
+        "cycle": cycle,
+        "compute_cv": omega_cv is not None,
+    }
+    if cv_backend_used is not None:
+        ctrl["cv_backend_used"] = cv_backend_used
+    if cv_options_used is not None:
+        ctrl["cv_inference_options"] = dict(cv_options_used)
+
     return EmbeddingResult(
         eta_prior=eta_prior_arr,
         eta=eta_post,
         omega=omega,
+        omega_cv=omega_cv,
         elbo=np.asarray(elbo_values, dtype=np.float64) if elbo_every else None,
         sample_names=scp_result.prism.sample_names,
         gene_names=reference.gene_names,
         program_names=program_names,
         env_cell_names=reference.cell_names,
-        control_param={
-            "inference_options": dict(normalized_inference),
-            "optimization_options": dict(normalized_optimization),
-            "method_requested": backend_resolution.method_requested,
-            "method_used": backend_resolution.method_used,
-            "backend_requested": backend_resolution.backend_requested,
-            "backend_used": backend_resolution.backend_used,
-            "backend_fallback": backend_resolution.fallback,
-            "backend_uses_triton": bool(getattr(backend_resolution.backend, "uses_triton", False)),
-            "cycle": cycle,
-        },
+        control_param=ctrl,
     )
 
 
@@ -337,6 +425,8 @@ def learn_embedding_nmf(
     nmf_control: NMFControl | None = None,
     em_result: EmbeddingResult | None = None,
     compute_elbo: bool | int = False,
+    compute_cv: bool = False,
+    cv_inference_options: Mapping[str, object] | None = None,
     method: str | None = None,
     backend: str | None = None,
     n_jobs: int = 1,
@@ -391,6 +481,8 @@ def learn_embedding_nmf(
         optimization_options=optimization_options,
         em_result=em_result,
         compute_elbo=compute_elbo,
+        compute_cv=compute_cv,
+        cv_inference_options=cv_inference_options,
         n_jobs=n_jobs,
         progress=progress,
     )

@@ -257,16 +257,16 @@ if _TORCH_AVAILABLE:
             psi_mal = psi_mal.index_select(1, live)
             psi_env = psi_env.index_select(1, live)
         floor = _denom_floor(dtype)
-        # (G, K_env + 1): psi_env transposed, plus a ones column so that the
-        # GEMM producing Z's environment block also produces sum_g Y -- see
-        # _tumor_step.
+        # (G, K_env + 1): transposed view of [psi_env; ones], so the GEMM
+        # producing Z's environment block also produces sum_g Y without
+        # materializing a transposed copy -- see _tumor_step.
         psi_env_aug = torch.cat(
             [
-                psi_env.transpose(0, 1),
-                torch.ones(psi_env.shape[1], 1, device=device, dtype=dtype),
+                psi_env,
+                torch.ones(1, psi_env.shape[1], device=device, dtype=dtype),
             ],
-            dim=1,
-        ).contiguous()
+            dim=0,
+        ).transpose(0, 1)
         step = step_fn or _tumor_step
 
         eta, theta = _iterate_fixed_point(

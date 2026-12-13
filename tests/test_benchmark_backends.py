@@ -393,26 +393,43 @@ def test_sampler_mode_does_not_build_the_cell_state_z(method, monkeypatch):
     assert out.theta.shape == (3, 2)
 
 
-def test_sampler_mode_still_uses_run_all_joint_for_gibbs():
+def test_sampler_mode_still_uses_joint_gibbs_not_theta_shortcut():
     """Gibbs has no theta-only shortcut -- its Z is a Monte Carlo average, not a
-    function of theta -- so it must keep going through run_all_joint."""
+    function of theta -- so it goes through run_all_joint_merged (when Numba is
+    active) or run_all_joint (pure-NumPy fallback), never run_all_theta_only."""
     from benchmarks.benchmark_backends import _run_sampler
 
     from scprism.sampler.numpy_backend import NumpyGibbsBackend
 
-    calls: list[str] = []
-    backend = NumpyGibbsBackend()
-    original = backend.run_all_joint
-
-    def _record(*args, **kwargs):
-        calls.append("run_all_joint")
-        return original(*args, **kwargs)
-
-    backend.run_all_joint = _record  # type: ignore[method-assign]
     control = {"chain_length": 8, "burn_in": 4, "alpha": 1.0, "allocation_sampler": "exact"}
-    out = _run_sampler(backend, _sampler_prism(), control, "bayesprism", n_jobs=1)
-    assert calls == ["run_all_joint"]
-    assert out.theta.shape == (3, 2)
+
+    # Numba path uses merged joint accumulation
+    merged_calls: list[str] = []
+    backend_nb = NumpyGibbsBackend(use_numba=True)
+    orig_merged = backend_nb.run_all_joint_merged
+
+    def _record_merged(*args, **kwargs):
+        merged_calls.append("run_all_joint_merged")
+        return orig_merged(*args, **kwargs)
+
+    backend_nb.run_all_joint_merged = _record_merged  # type: ignore[method-assign]
+    out_nb = _run_sampler(backend_nb, _sampler_prism(), control, "bayesprism", n_jobs=1)
+    assert merged_calls == ["run_all_joint_merged"]
+    assert out_nb.theta.shape == (3, 2)
+
+    # Pure-NumPy fallback uses run_all_joint
+    joint_calls: list[str] = []
+    backend_ref = NumpyGibbsBackend(use_numba=False)
+    orig_joint = backend_ref.run_all_joint
+
+    def _record_joint(*args, **kwargs):
+        joint_calls.append("run_all_joint")
+        return orig_joint(*args, **kwargs)
+
+    backend_ref.run_all_joint = _record_joint  # type: ignore[method-assign]
+    out_ref = _run_sampler(backend_ref, _sampler_prism(), control, "bayesprism", n_jobs=1)
+    assert joint_calls == ["run_all_joint"]
+    assert out_ref.theta.shape == (3, 2)
 
 
 def test_main_saves_finished_rows_before_a_later_crash(monkeypatch, tmp_path):
