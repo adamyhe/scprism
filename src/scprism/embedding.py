@@ -244,7 +244,11 @@ def learn_embedding(
     stored_method_used = scp_result.control_param.get(
         "method_used"
     ) or scp_result.control_param.get("method_requested")
-    same_internal_method = stored_method_used == backend_resolution.method_used
+    stored_backend_used = scp_result.control_param.get("backend_used")
+    same_backend = (
+        stored_backend_used is None or stored_backend_used == backend_resolution.backend_used
+    )
+    same_internal_method = stored_method_used == backend_resolution.method_used and same_backend
     if inference_options is None and not same_internal_method:
         inference_options = (
             _method_options(
@@ -356,7 +360,9 @@ def learn_embedding(
         cv_backend_obj = cv_resolution.backend
         if cv_inference_options is not None:
             selected_cv_opts: Mapping[str, object] | None = cv_inference_options
-        elif stored_method_used == "bayesprism":
+        elif stored_method_used == "bayesprism" and (
+            stored_backend_used is None or stored_backend_used == cv_resolution.backend_used
+        ):
             selected_cv_opts = scp_result.control_param.get("inference_options")
         else:
             selected_cv_opts = _method_options("bayesprism", None, K_total)

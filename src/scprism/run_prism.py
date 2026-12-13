@@ -869,7 +869,11 @@ def update_theta(
             backend = stored_backend
     backend_resolution = _resolve_method_backend(method, backend)
     backend_obj = backend_resolution.backend
-    same_method = stored_method_used == backend_resolution.method_used
+    stored_backend_used = scp_result.control_param.get("backend_used")
+    same_backend = (
+        stored_backend_used is None or stored_backend_used == backend_resolution.backend_used
+    )
+    same_method = stored_method_used == backend_resolution.method_used and same_backend
     selected_inference = (
         inference_options
         if inference_options is not None

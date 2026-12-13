@@ -543,3 +543,24 @@ def test_torch_embedding_compute_cv_uses_torch_gibbs():
     assert res.omega_cv.shape == res.omega.shape
     assert np.isfinite(res.omega_cv).all()
     assert res.control_param["cv_backend_used"] == "TorchGibbsBackend"
+
+
+def test_embedding_does_not_leak_torch_chunk_size_into_numpy_backend():
+    scp, eta_true, _ = _make_tumor_result()
+    scp.control_param = {
+        "method_requested": "instaprism",
+        "method_used": "instaprism",
+        "backend_requested": "torch_cuda",
+        "backend_used": "TorchInstaPrismBackend",
+        "inference_options": dict(max_iter=20, tol=0.0, alpha=1e-8, chunk_size=None),
+        "optimization_options": dict(max_iter=10, sigma=2.0),
+    }
+    res = learn_embedding(
+        scp,
+        eta_prior=eta_true,
+        cycle=1,
+        method="fixed_point",
+        backend="numpy",
+    )
+    assert res.control_param["backend_used"] == "InstaPrismBackend"
+    assert "chunk_size" not in res.control_param["inference_options"]
