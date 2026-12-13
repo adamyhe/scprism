@@ -141,7 +141,10 @@ res.update_theta(
 Reuse the stored initial joint posterior, then repeat only the reference update
 and final theta pass. By default it reuses the stored method/backend. This is
 useful when changing optimization controls or the backend used for final
-fractions. The initial allocations are not resampled.
+fractions (e.g., running `prism.run(method="instaprism", compute_cv=True)` or
+`res.update_theta(method="bayesprism")` to combine fast InstaPrism Stages 1–2
+with a single BayesPrism Gibbs final pass for posterior `theta_cv`). The
+initial allocations are not resampled.
 
 ## Option dictionaries
 

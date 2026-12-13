@@ -153,8 +153,16 @@ class Prism:
         backend: str | None = None,
         progress: bool = False,
         keep_cell_state_z: bool = False,
+        compute_cv: bool = False,
+        cv_inference_options: Mapping[str, object] | None = None,
     ) -> SCPrism:
-        """Run initial inference, optional reference update, and final theta estimation."""
+        """Run initial inference, optional reference update, and final theta estimation.
+
+        When ``method="instaprism"`` and ``compute_cv=True`` (requires
+        ``update_gibbs=True``), Stages 1--2 run fast deterministic InstaPrism
+        inference and reference updating while Stage 3 switches to a single
+        BayesPrism Gibbs pass to emit final posterior ``theta_cv``.
+        """
         from .run_prism import run_prism
 
         return run_prism(
@@ -167,6 +175,8 @@ class Prism:
             backend=backend,
             progress=progress,
             keep_cell_state_z=keep_cell_state_z,
+            compute_cv=compute_cv,
+            cv_inference_options=cv_inference_options,
         )
 
 

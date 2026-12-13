@@ -614,6 +614,8 @@ def run_prism(
     backend: str | None = None,
     progress: bool = False,
     keep_cell_state_z: bool = False,
+    compute_cv: bool = False,
+    cv_inference_options: Mapping[str, object] | None = None,
 ) -> SCPrism:
     """Run the full scprism deconvolution workflow.
 
@@ -706,6 +708,10 @@ def run_prism(
     """
     backend_resolution = _resolve_method_backend(method, backend)
     backend_obj = backend_resolution.backend
+    want_hybrid_cv = bool(compute_cv or cv_inference_options is not None)
+    if want_hybrid_cv and backend_resolution.method_used != "bayesprism" and not update_gibbs:
+        raise ValueError("compute_cv=True with method='instaprism' requires update_gibbs=True")
+
     selected_inference = _method_options(
         backend_resolution.method_used,
         inference_options,
@@ -718,6 +724,29 @@ def run_prism(
     if prism.phi_cell_state.pseudo_min == 0.0:
         normalized_inference = dict(normalized_inference)
         normalized_inference["alpha"] = max(1.0, float(normalized_inference["alpha"]))
+
+    final_backend_obj = backend_obj
+    final_inference = normalized_inference
+    final_resolution: _BackendResolution | None = None
+    if update_gibbs and want_hybrid_cv and (
+        backend_resolution.method_used != "bayesprism" or cv_inference_options is not None
+    ):
+        cv_backend_req = (
+            backend_resolution.backend_requested
+            if backend_resolution.backend_requested in _METHOD_BACKEND_LOADERS["bayesprism"]
+            else "numpy"
+        )
+        final_resolution = _resolve_method_backend("bayesprism", cv_backend_req)
+        final_backend_obj = final_resolution.backend
+        selected_final = _method_options(
+            "bayesprism",
+            cv_inference_options,
+            prism.phi_cell_type.phi.shape[0],
+        )
+        final_inference = _normalize_backend_options(final_backend_obj, selected_final)
+        if prism.phi_cell_state.pseudo_min == 0.0:
+            final_inference = dict(final_inference)
+            final_inference["alpha"] = max(1.0, float(final_inference["alpha"]))
 
     phases = ["initial inference"]
     if update_gibbs:
@@ -759,14 +788,26 @@ def run_prism(
                 reference=psi,
                 mixture=prism.mixture,
                 sample_names=prism.sample_names,
-                inference_options=normalized_inference,
-                backend=backend_obj,
+                inference_options=final_inference,
+                backend=final_backend_obj,
                 n_jobs=n_jobs,
                 progress=progress,
             )
 
     if jp_cs is None or jp_ct is None:  # pragma: no cover - phases always include initial pass
         raise RuntimeError("run_prism did not produce an initial posterior")
+
+    ctrl = _control_param(
+        normalized_inference,
+        normalized_optimization,
+        update_gibbs,
+        backend_resolution,
+    )
+    if final_resolution is not None:
+        ctrl["compute_cv"] = True
+        ctrl["final_method_used"] = "bayesprism"
+        ctrl["final_backend_used"] = final_resolution.backend_used
+        ctrl["cv_inference_options"] = dict(final_inference)
 
     if not update_gibbs:
         return SCPrism(
@@ -775,12 +816,7 @@ def run_prism(
             posterior_initial_cell_type=jp_ct,
             reference_update=None,
             posterior_theta_f=None,
-            control_param=_control_param(
-                normalized_inference,
-                normalized_optimization,
-                update_gibbs,
-                backend_resolution,
-            ),
+            control_param=ctrl,
         )
 
     if psi is None or theta_f is None:  # pragma: no cover - guarded by update_gibbs phases
@@ -792,12 +828,7 @@ def run_prism(
         posterior_initial_cell_type=jp_ct,
         reference_update=psi,
         posterior_theta_f=theta_f,
-        control_param=_control_param(
-            normalized_inference,
-            normalized_optimization,
-            update_gibbs,
-            backend_resolution,
-        ),
+        control_param=ctrl,
     )
 
 
