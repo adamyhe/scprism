@@ -253,6 +253,7 @@ def test_one_em_cycle_returns_finite_outputs_and_elbo():
         scp,
         eta_prior=eta_true,
         cycle=1,
+        method="gibbs",
         inference_options=dict(chain_length=16, burn_in=8, thinning=2, alpha=1.0, seed=5),
         optimization_options=dict(max_iter=5),
         compute_elbo=True,
@@ -264,21 +265,43 @@ def test_one_em_cycle_returns_finite_outputs_and_elbo():
     assert res.elbo is not None and res.elbo.shape == (1,)
     tumor_mass = 1.0 - scp.posterior_theta_f.theta[:, 1:].sum(axis=1)  # type: ignore[union-attr]
     np.testing.assert_allclose(res.omega.sum(axis=1), tumor_mass, atol=0.1)
+    assert res.control_param["method_requested"] == "gibbs"
+    assert res.control_param["method_used"] == "gibbs"
     assert res.control_param["inference_options"]["chain_length"] == 16
     assert res.control_param["optimization_options"]["max_iter"] == 5
 
 
-def test_embedding_reuses_stored_options():
+def test_embedding_defaults_to_fixed_point_even_on_gibbs_result():
     scp, eta_true, _ = _make_tumor_result()
     res = learn_embedding(scp, eta_prior=eta_true, cycle=1)
 
-    assert res.control_param["inference_options"]["chain_length"] == 30
+    assert res.control_param["method_requested"] == "fixed_point"
+    assert res.control_param["method_used"] == "fixed_point"
+    assert "max_iter" in res.control_param["inference_options"]
+    assert "chain_length" not in res.control_param["inference_options"]
     assert res.control_param["optimization_options"]["max_iter"] == 20
+
+
+def test_embedding_gibbs_reuses_stored_gibbs_options_and_accepts_bayesprism_alias():
+    scp, eta_true, _ = _make_tumor_result()
+    for alias in ("gibbs", "bayesprism"):
+        res = learn_embedding(scp, eta_prior=eta_true, cycle=1, method=alias)
+        assert res.control_param["method_requested"] == "gibbs"
+        assert res.control_param["method_used"] == "gibbs"
+        assert res.control_param["inference_options"]["chain_length"] == 30
+        assert res.control_param["optimization_options"]["max_iter"] == 20
+
+
+def test_embedding_rejects_instaprism_method_alias():
+    scp, eta_true, _ = _make_tumor_result()
+    with pytest.raises(ValueError, match="fixed_point"):
+        learn_embedding(scp, eta_prior=eta_true, cycle=1, method="instaprism")
 
 
 def test_embedding_reuses_stored_deterministic_backend_and_options():
     scp, eta_true, _ = _make_tumor_result()
     scp.control_param["method_requested"] = "instaprism"
+    scp.control_param["method_used"] = "instaprism"
     scp.control_param["backend_requested"] = "numpy"
     scp.control_param["inference_options"] = {
         "max_iter": 12,
@@ -288,7 +311,8 @@ def test_embedding_reuses_stored_deterministic_backend_and_options():
 
     res = learn_embedding(scp, eta_prior=eta_true, cycle=1)
 
-    assert res.control_param["method_requested"] == "instaprism"
+    assert res.control_param["method_requested"] == "fixed_point"
+    assert res.control_param["method_used"] == "fixed_point"
     assert res.control_param["backend_requested"] == "numpy"
     assert res.control_param["inference_options"]["max_iter"] == 12
 
@@ -301,10 +325,10 @@ def test_torch_embedding_backends_run_one_cycle():
     opt = dict(max_iter=5)
 
     for method in (
-        "bayesprism",
-        "instaprism",
+        "gibbs",
+        "fixed_point",
     ):
-        inference_options = dict(max_iter=16, alpha=1.0) if method == "instaprism" else ctrl
+        inference_options = dict(max_iter=16, alpha=1.0) if method == "fixed_point" else ctrl
         res = learn_embedding(
             scp,
             eta_prior=eta_true,

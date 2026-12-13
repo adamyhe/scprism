@@ -16,6 +16,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - On full TCGA-GBM (`N=169, G=16,145, K=73, C=6`, 8 CPU threads), runs exact CPU Gibbs in **320.2 s (5.34 min)** (**11.5× faster** than 8-core R BayesPrism at 3,669.9 s; `r = 1.00000`, `max|Δ| = 2.19e-4`) and Poisson CPU Gibbs in **185.0 s (3.08 min)** (**19.8× faster**; `r = 1.00000`, `max|Δ| = 2.64e-4`), cutting peak RSS **8.2×** from 6.19 GB to 758 MB.
 - **Benchmark harness:** Added per-repeat garbage collection and `VmRSS` / `VmHWM` memory snapshots to `benchmarks/paper/bench_r_gbm.R`, and added CPU Gibbs B1 benchmark rows to `benchmarks/paper/results/workstation_rtx5080/`.
 
+### Changed
+
+- **Tumor-program embedding defaults & method naming (`learn_embedding`, `learn_embedding_nmf`):**
+  - Renamed embedding E-step methods to `method="fixed_point"` (our deterministic constrained fixed-point E-step, now the **default** even on `SCPrism` results produced with BayesPrism Gibbs) and `method="gibbs"` (accepting `"bayesprism"` as an alias for BayesPrism-equivalent Monte Carlo EM).
+  - Removed `method="instaprism"` on `learn_embedding()` / `learn_embedding_nmf()` since InstaPrism does not implement tumor-program embedding.
+  - When `backend=None`, `learn_embedding()` still inherits the compatible compute `backend` from the `SCPrism` result without leaking Gibbs-only `inference_options` into fixed-point runs.
+
 ## [0.1.1] - 2026-12-10
 
 ### Changed

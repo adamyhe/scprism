@@ -235,8 +235,8 @@ def _assert_embedding_matches_r(
         assert r_p >= eta_corr_min, f"program {p} log-eta Pearson r={r_p:.4f} < {eta_corr_min}"
 
 
-def test_python_learn_embedding_instaprism_matches_r_bayesprism():
-    """Python learn_embedding (InstaPrism) matches R BayesPrism embedding fixtures."""
+def test_python_learn_embedding_fixed_point_matches_r_bayesprism():
+    """Python learn_embedding (fixed_point) matches R BayesPrism embedding fixtures."""
     _require_gbm_and_embedding_generated()
     scp, eta_prior, eta_post, omega, _elbo, emb_ctrl, _gibbs_opts, opt_opts = (
         _load_r_scp_and_embedding_fixtures()
@@ -245,7 +245,7 @@ def test_python_learn_embedding_instaprism_matches_r_bayesprism():
         scp,
         eta_prior=eta_prior,
         cycle=int(emb_ctrl["cycle"]),
-        method="instaprism",
+        method="fixed_point",
         backend="numpy",
         optimization_options=opt_opts,
         n_jobs=4,
@@ -270,7 +270,7 @@ def test_python_learn_embedding_gibbs_cuda_matches_r_bayesprism():
         scp,
         eta_prior=eta_prior,
         cycle=int(emb_ctrl["cycle"]),
-        method="bayesprism",
+        method="gibbs",
         backend="torch_cuda",
         inference_options=gibbs_opts,
         optimization_options=opt_opts,

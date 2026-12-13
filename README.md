@@ -10,7 +10,7 @@
 ## Features
 
 - Full BayesPrism workflow via class methods on `Prism` (`Prism.from_counts()`, `Prism.from_adata()`, `prism.run()`) and `SCPrism` (`res.update_theta()`, `res.get_fraction()`, `res.get_exp()`, `res.rebuild_cell_type_z()`, `res.to_adata()`), plus scverse-style preprocessing helpers under `scprism.pp` (`cleanup_genes()`, `select_gene_type()`, `get_exp_stat()`, `select_marker()`).
-- Tumor-program embedding via conditional EM: `res.learn_embedding()` and `res.learn_embedding_nmf()`.
+- Tumor-program embedding via conditional EM: `res.learn_embedding()` and `res.learn_embedding_nmf()` (defaults to `method="fixed_point"`, our deterministic constrained fixed-point E-step; pass `method="gibbs"` for BayesPrism-equivalent Monte Carlo EM).
 - Two inference families across CPU and GPU:
 
 | Method | Backends | Notes |

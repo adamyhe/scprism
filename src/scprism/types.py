@@ -361,7 +361,12 @@ class SCPrism:
         n_jobs: int = 1,
         progress: bool = False,
     ) -> EmbeddingResult:
-        """Learn shared malignant gene programs via conditional EM."""
+        """Learn shared malignant gene programs via conditional EM.
+
+        Defaults to ``method="fixed_point"`` (deterministic constrained
+        fixed-point E-step); pass ``method="gibbs"`` (alias ``"bayesprism"``)
+        for BayesPrism-equivalent Monte Carlo EM.
+        """
         from .embedding import learn_embedding
 
         return learn_embedding(
@@ -393,7 +398,12 @@ class SCPrism:
         progress: bool = False,
         **kwargs: Any,
     ) -> EmbeddingResult:
-        """Initialize malignant programs with NMF and run conditional-EM embedding."""
+        """Initialize malignant programs with NMF and run conditional-EM embedding.
+
+        Defaults to ``method="fixed_point"`` (deterministic constrained
+        fixed-point E-step); pass ``method="gibbs"`` (alias ``"bayesprism"``)
+        for BayesPrism-equivalent Monte Carlo EM.
+        """
         from .embedding import learn_embedding_nmf
 
         return learn_embedding_nmf(

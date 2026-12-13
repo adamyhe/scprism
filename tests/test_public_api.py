@@ -209,7 +209,7 @@ def test_prism_and_scprism_method_workflow():
     emb = res.learn_embedding(
         eta_prior=eta_prior,
         cycle=2,
-        method="instaprism",
+        method="fixed_point",
         backend="numpy",
         inference_options={"max_iter": 15},
         optimization_options={"max_iter": 20},
@@ -222,7 +222,7 @@ def test_prism_and_scprism_method_workflow():
         n_programs=2,
         cycle=2,
         nmf_control=NMFControl(nrun=2, seed=0, max_iter=50),
-        method="instaprism",
+        method="fixed_point",
         backend="numpy",
         inference_options={"max_iter": 15},
         optimization_options={"max_iter": 20},

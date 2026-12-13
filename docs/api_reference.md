@@ -407,12 +407,16 @@ input arrays.
 
 `res.learn_embedding()` requires a completed tumor-mode `SCPrism` result and
 either an `eta_prior` matrix or a previous `EmbeddingResult` in `em_result`.
+It defaults to `method="fixed_point"` (our deterministic constrained
+fixed-point E-step); pass `method="gibbs"` (or alias `"bayesprism"`) for
+BayesPrism-equivalent Monte Carlo EM. When `backend` is omitted, it inherits
+the compute backend from `res`.
 
 ```python
 embedding = res.learn_embedding(
     eta_prior=eta_prior,
     cycle=50,
-    method="bayesprism",
+    method="fixed_point",
     backend="numpy",
 )
 ```

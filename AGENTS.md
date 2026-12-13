@@ -48,7 +48,7 @@ Important implementation details:
 - Do not add hardware-tuned constants to dispatch decisions; cross-backend choice is always explicit by the caller.
 - Final theta-only passes do not produce `Z`; any exported `Z` comes from the initial cell-type posterior.
 - AnnData support is optional and must remain a wrapper layer using the `scprism_*` metadata prefix.
-- In tumor embedding, `omega` rows sum to inferred tumor mass, not to one.
+- In tumor embedding (`learn_embedding`, `learn_embedding_nmf`), `omega` rows sum to inferred tumor mass, not to one; `method="fixed_point"` (constrained fixed-point E-step) is the default and `method="gibbs"` (alias `"bayesprism"`) runs BayesPrism-equivalent conditional Gibbs MCEM (`"instaprism"` is not accepted).
 
 ## Testing & Benchmarks
 
