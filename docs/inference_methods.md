@@ -3,28 +3,63 @@
 [Documentation index](README.md) | [Public API](api_reference.md) |
 [Testing and benchmarking](testing_and_benchmarking.md)
 
-scprism provides BayesPrism Gibbs sampling and the InstaPrism deterministic
-fixed-point estimator. Both use the same bulk counts `X`, reference expression
-`Phi`, and sample fractions `theta`, but make different choices about the
-latent allocation matrix `Z` and posterior uncertainty.
+scprism unifies **BayesPrism** stochastic Gibbs sampling and **InstaPrism**
+deterministic fixed-point estimation across Numba CPU and PyTorch/Triton GPU
+backends, and extends deterministic fixed-point inference to **conditional-EM
+tumor-program embedding** and **hybrid fixed-point + conditional Gibbs
+uncertainty estimation (`compute_cv=True`)**.
 
 - **BayesPrism (`method="bayesprism"`)**: samples latent allocations and
   posterior fractions via a Dirichlet-multinomial Gibbs chain (exact
-  multinomial or optional Poisson allocation approximation).
+  multinomial or optional independent-Poisson allocation approximation).
 - **InstaPrism (`method="instaprism"`)**: deterministic fixed-point fraction
-  updates matching the R InstaPrism algorithm to ~1e-13 on CPU float64.
+  updates matching the R InstaPrism algorithm to ~2.7e-14 on CPU float64.
+- **Hybrid deconvolution (`method="instaprism", compute_cv=True`)**: runs fast
+  deterministic InstaPrism for Stages 1–2 (initial inference + MAP/MLE
+  reference update), then runs a single BayesPrism Gibbs pass in Stage 3 to
+  emit final posterior coefficients of variation (`theta_cv`).
+- **Constrained fixed-point tumor embedding (`learn_embedding(method="fixed_point")`)**:
+  default deterministic E-step for conditional-EM malignant program learning,
+  matching 20-cycle Gibbs Monte Carlo EM (`r = 0.9999`) ~55× faster on GPU,
+  with optional `compute_cv=True` to emit `omega_cv` via a single
+  post-convergence conditional Gibbs pass.
 
 In practice, InstaPrism produces cell proportion estimates very close to
 scprism Gibbs and R BayesPrism while substantially reducing runtime. Its main
-differences from Gibbs are how `Z` is formed and that `theta_cv` is not
-estimated (NaN-filled).
+differences from full Gibbs are how `Z` is formed and that `theta_cv` is
+NaN-filled unless `compute_cv=True` is enabled.
 
 ## Method configurations
 
-| Method | Backends | Update style | Main option |
+| Task / mode | Backends | Update style | Main option |
 | --- | --- | --- | --- |
-| `"bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Gibbs sampling | `allocation_sampler="exact"` or `"poisson"` |
-| `"instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | deterministic fixed point | `max_iter=max(100, 2*K)` by default |
+| Deconvolution: `method="bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Full Gibbs sampling | `allocation_sampler="exact"` or `"poisson"` |
+| Deconvolution: `method="instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Deterministic fixed point | `max_iter=max(100, 2*K)` by default |
+| Deconvolution: `method="instaprism", compute_cv=True` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` (`"torch_mps"` uses CPU Gibbs for Stage 3) | Fixed-point Stages 1–2 + Gibbs Stage 3 | `cv_inference_options` (optional Gibbs dict) |
+| Tumor embedding: `method="fixed_point"` (default) | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Constrained fixed-point E-step + MAP M-step | `compute_cv=True` for post-convergence Gibbs `omega_cv` |
+| Tumor embedding: `method="gibbs"` (alias `"bayesprism"`) | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Conditional Gibbs MCEM + MAP M-step | Always populates `omega_cv` |
+
+## Which mode should I choose?
+
+- **Laptops, Colab CPU, or rapid exploration (point estimates):**
+  `prism.run(method="instaprism", backend="numpy", n_jobs=...)` and
+  `res.learn_embedding(method="fixed_point")` (the default). Completes 169
+  TCGA-GBM tumors in <1 s (deconvolution) and ~3–4 s (20-cycle embedding) on
+  8 CPU threads.
+- **Fast fractions + posterior uncertainty (`theta_cv` / `omega_cv`):**
+  Pass `compute_cv=True` on `prism.run(method="instaprism", compute_cv=True)`
+  and `res.learn_embedding(method="fixed_point", compute_cv=True)`. Runs
+  7–15× faster than full Gibbs (~1.0 s deconvolution and ~2.4 s 20-cycle
+  embedding on a single GPU; ~43 s and ~74 s on 8 CPU threads) while matching
+  full Gibbs posterior CVs (`ρ = 0.994–0.9996`).
+- **Exact R BayesPrism parity or cell-state posterior distributions:**
+  Use full `method="bayesprism"` with `allocation_sampler="exact"` (and
+  `method="gibbs"` for embedding). On NVIDIA CUDA GPUs, fused Triton kernels
+  finish full 169-sample TCGA-GBM deconvolution in ~8 s; on CPU, fused Numba
+  kernels finish in ~5.3 min (11.5× faster than 8-core R BayesPrism).
+- **Faster full Gibbs when ~4% CV inflation is acceptable:**
+  Pass `inference_options={"allocation_sampler": "poisson"}` for a 1.3–1.7×
+  speedup over exact multinomial sampling across CPU and GPU.
 
 Exact NumPy example:
 
@@ -117,10 +152,14 @@ After drawing `Z`, Gibbs samples `theta` from the conjugate Dirichlet posterior:
 theta_n. | Z_n.. ~ Dirichlet(alpha + sum_g Z_ng.)
 ```
 
-scprism's exact NumPy Gibbs backend implements this behavior in
-`NumpyGibbsBackend` with `allocation_sampler="exact"`. `TorchGibbsBackend`
-targets the same posterior in batched tensor operations (using the fused Triton
-kernel by default on NVIDIA Volta+ GPUs in `float32`).
+scprism's CPU Gibbs backend (`NumpyGibbsBackend`) dispatches exact-multinomial
+and independent-Poisson sampling by default to fused, SIMD-tiled Numba kernels
+(`use_numba=True`) parallelized across samples with deterministic per-sample
+seeding, portable LLVM vectorization across x86 and ARM CPUs, and zero
+`(N, G, K_state)` materialization when `keep_cell_state_z=False` (~11.5–19.8×
+faster than 8-core R BayesPrism on CPU). `TorchGibbsBackend` targets the same
+posterior in batched tensor operations (using fused Triton kernels by default
+on NVIDIA Volta+ GPUs in `float32`, ~456–582× faster than R BayesPrism).
 
 ## Poisson Gibbs
 
@@ -133,17 +172,16 @@ Z_ngk ~ Poisson(X_ng * pi_ngk)
 ```
 
 This relaxes the exact per-gene constraint (`sum_k Z_ngk = X_ng` holds in
-expectation rather than per draw) while still running a full Gibbs chain. On
-Volta+ NVIDIA GPUs both exact-multinomial and Poisson modes dispatch to fused
-Triton kernels (Knuth + cancellation-free `float32` Stirling PTRS for Poisson),
-matching the same low VRAM footprint while running ~1.25x faster than exact
-multinomial.
+expectation rather than per draw) while still running a full Gibbs chain. It
+runs ~1.7× faster on CPU (Numba) and ~1.3× faster on Volta+ NVIDIA GPUs (fused
+Triton Knuth + cancellation-free `float32` Stirling PTRS kernel) at the cost of
+an expected ~4% inflation in posterior `theta_cv`.
 
 ## InstaPrism
 
 The InstaPrism method is a deterministic fixed-point estimator ported to match
 the [R InstaPrism package](https://github.com/humengying0907/InstaPrism)
-(verified against real R output to ~1e-13 — see
+(verified against real R output to `max|Δ| = 2.7e-14` on CPU float64 — see
 `tests/test_instaprism_equivalence.py`). It uses current fraction estimates
 directly in the allocation update:
 
@@ -158,16 +196,84 @@ additive pseudocount (`alpha` is accepted in `inference_options` for API
 consistency but has no effect on InstaPrism's output).
 
 scprism computes expected `Z` statistics on demand for the BayesPrism workflow,
-and fills `theta_cv` with NaN because InstaPrism is a point estimator rather
-than a posterior sampler.
+and fills `theta_cv` with NaN unless `compute_cv=True` is requested.
+
+## Constrained fixed-point tumor-program embedding
+
+In BayesPrism, learning `K_prog` shared malignant gene programs `(eta, omega)`
+via conditional EM runs a full conditional Gibbs Markov chain inside every EM
+E-step, whereas R InstaPrism does not implement tumor-program embedding.
+Because the MAP M-step depends only on expected malignant sufficient statistics
+`Z_gp`, `scprism` introduces a deterministic constrained fixed-point E-step as
+the default solver (`res.learn_embedding(method="fixed_point")`).
+
+Holding inferred non-malignant fractions `theta_env` and updated non-malignant
+profiles `psi_env` fixed, each tumor's residual malignant mass
+`tau_n = 1 - sum_e theta_{ne}` is redistributed across programs
+`eta in R_+^{K_prog x G}` by iterating:
+
+```text
+d_ng      = sum_{p=1}^{K_prog} omega_np * eta_pg + sum_e theta_ne * psi_eg
+Z_hat_np  = omega_np * sum_g (X_ng * eta_pg / d_ng)
+omega_np <- tau_n * Z_hat_np / sum_{p'=1}^{K_prog} Z_hat_np'
+```
+
+These iterations execute as batched matrix products on CPU and CUDA-graphed
+iterations on GPU. At convergence, expected malignant sufficient statistics are
+accumulated directly via a single factored matrix product without materializing
+an `(N, G, K_prog)` tensor:
+
+```text
+Z_gp = eta_pg * sum_{n=1}^N (omega_np * X_ng / d_ng)
+```
+
+`Z_gp` is passed to the exact same multi-threaded Numba Dai–Yuan MAP M-step as
+BayesPrism's Monte Carlo EM Gibbs E-step (`method="gibbs"`). On 20-cycle
+TCGA-GBM embedding (`K_prog=5`, `N=169`), `method="fixed_point"` matches
+20-cycle exact Gibbs MCEM to `r = 0.99992` on program weights `omega` and
+`r = 0.99989` on log-profiles `log(1 + 1e6 * eta)` while running ~55× faster on
+GPU (0.65 s vs. 35.9 s) and finishing in ~3.7 s on 8 CPU threads.
+
+## Hybrid fixed-point inference with conditional Gibbs uncertainty (`compute_cv=True`)
+
+Both final cell-type uncertainty (`theta_cv`) and tumor-program weight
+uncertainty (`omega_cv`) are empirical-Bayes conditional posteriors evaluated
+at fixed MAP/MLE-updated profiles (`psi_hat` or `eta_hat`). Full BayesPrism
+spends ~88% of deconvolution time sampling the `K_state`-component initial
+chain and ~95% of 20-cycle embedding time sampling transient EM cycles whose
+intermediate `eta^(t)` are discarded.
+
+Passing `compute_cv=True` unlocks a unified hybrid path across both workflows:
+
+1. **Deconvolution (`prism.run(method="instaprism", compute_cv=True)`):**
+   Stages 1–2 run fast deterministic InstaPrism and MAP/MLE reference updating,
+   then Stage 3 runs a single BayesPrism Gibbs pass to emit final `theta_f` and
+   `theta_cv`. On TCGA-GBM, this runs 7.4–7.7× faster than full Gibbs (1.04 s
+   on GPU, 43.1 s on 8 CPU threads) while closely matching full Gibbs
+   `theta_cv` (`ρ = 0.994` vs. R BayesPrism; matched-seed GPU `ρ = 0.9996`,
+   median ratio `1.001`). Note that InstaPrism's positive reference offset
+   slightly shifts the updated `psi_hat` relative to full Gibbs
+   (`max|Δtheta_f| = 2.8e-3` vs. `3.5e-4` for full Gibbs).
+2. **Tumor embedding (`res.learn_embedding(method="fixed_point", compute_cv=True)`):**
+   Runs all EM cycles with the constrained fixed-point E-step to obtain
+   converged `eta_hat` and `omega`, then runs a single post-convergence
+   conditional Gibbs pass at `eta_hat` to emit `omega_cv`. On 20-cycle
+   TCGA-GBM embedding, this runs 14.7× faster than 20-cycle GPU Gibbs (2.44 s
+   vs. 35.8 s) and matches 20-cycle Gibbs `omega_cv` (matched-seed GPU
+   `ρ = 0.999`, median ratio `0.998`).
+
+As in BayesPrism Stage 3, both `theta_cv` and `omega_cv` quantify conditional
+posterior uncertainty given fixed updated profiles (and fixed `theta_env` for
+`omega_cv`) rather than propagating full reference uncertainty.
 
 ## Comparison
 
-| Method | Allocation model | Theta update | Z semantics | `theta_cv` semantics |
+| Method | Allocation model | Theta / omega update | Z semantics | `theta_cv` / `omega_cv` semantics |
 | --- | --- | --- | --- | --- |
-| BayesPrism exact Gibbs | constrained multinomial | sampled Dirichlet chain | sampled posterior mean | empirical CV |
-| BayesPrism Poisson Gibbs | independent Poisson draws inside Gibbs | sampled Dirichlet chain | sampled posterior mean (row sums exact in expectation) | empirical CV |
-| InstaPrism | deterministic mean allocations | fixed-point fraction update | expected `Z` (reconstructed on demand) | NaN placeholder |
+| BayesPrism exact Gibbs (`method="bayesprism"` / `"gibbs"`) | Constrained multinomial | Sampled Dirichlet chain | Sampled posterior mean | Empirical Gibbs CV |
+| BayesPrism Poisson Gibbs (`allocation_sampler="poisson"`) | Independent Poisson draws inside Gibbs | Sampled Dirichlet chain | Sampled posterior mean (row sums exact in expectation) | Empirical Gibbs CV (~4% higher than exact) |
+| InstaPrism / Fixed-point (`method="instaprism"` / `"fixed_point"`) | Deterministic mean allocations | Fixed-point update | Expected `Z` (reconstructed on demand) | NaN / `None` placeholder |
+| Hybrid (`compute_cv=True`) | Deterministic for Stages 1–2 / EM cycles; Gibbs at convergence | Fixed-point then single Gibbs pass | Expected `Z` (reconstructed on demand) | Empirical conditional Gibbs CV at converged `psi` / `eta` |
 
 ## Reproducibility
 

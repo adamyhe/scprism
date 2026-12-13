@@ -76,21 +76,46 @@ prism.run(
     backend=None,
     progress=False,
     keep_cell_state_z=False,
+    compute_cv=False,
+    cv_inference_options=None,
 )
 ```
 
 Run initial joint inference, update the reference, and run a final theta-only
 pass. Set `update_gibbs=False` to stop after initial inference.
 
+`compute_cv` enables **hybrid fixed-point + conditional Gibbs uncertainty
+estimation** when `method="instaprism"` (requires `update_gibbs=True`):
+
+- Stages 1–2 run fast deterministic InstaPrism inference and MAP/MLE reference
+  updating to solve for the updated reference (`psi`), avoiding the expensive
+  `K_state`-component initial Markov chain.
+- Stage 3 switches directly to a single BayesPrism Gibbs pass on the matching
+  compute backend (`torch_cuda` -> `TorchGibbsBackend` with Triton kernels,
+  `numpy` -> fused Numba CPU Gibbs, `torch_mps` -> Numba CPU Gibbs) to emit
+  both final cell-type fractions (`posterior_theta_f.theta`) and posterior
+  coefficients of variation (`posterior_theta_f.theta_cv`).
+- Pass `cv_inference_options` (a Gibbs option dict such as
+  `dict(chain_length=1000, burn_in=500, thinning=2, seed=123, allocation_sampler="exact")`)
+  to customize the Stage 3 Gibbs chain; otherwise standard BayesPrism defaults
+  are used.
+- When `method="bayesprism"`, Stage 3 already runs Gibbs and emits `theta_cv`,
+  so `compute_cv=True` is a no-op unless `cv_inference_options` is supplied to
+  override the Stage 3 Gibbs settings.
+- In hybrid mode, `res.control_param` records `"compute_cv": True`,
+  `"final_method_used": "bayesprism"`, `"final_backend_used"`, and
+  `"cv_inference_options"`.
+
 `keep_cell_state_z` controls whether the cell-state-resolution posterior `Z`
 (`posterior_initial_cell_state.Z`) is retained. It is off by default: that
 array is the largest object the pipeline produces — ~1.5 GB for the 169-sample
 GBM reference at `K=73` — and nothing inside the library reads it, since the
 reference update and final theta pass consume cell-*type* sufficient
-statistics. With it off, InstaPrism and fused Triton CUDA BayesPrism avoid
-materializing `(N, G, K_state)` altogether (while NumPy/eager paths free it as
-soon as `merge_k` finishes), so it is not carried through the reference update,
-the final theta pass, or the returned result. Turn it on if you need
+statistics. With it off, InstaPrism, fused Numba CPU Gibbs, and fused Triton
+CUDA Gibbs all avoid materializing `(N, G, K_state)` altogether (only the
+legacy `use_numba=False` / eager Torch paths materialize and free it after
+`merge_k`), so it is not carried through the reference update, the final theta
+pass, or the returned result. Turn it on if you need
 `res.get_exp(..., state_or_type="state")`, which raises a message naming the flag
 otherwise. Cell-state *fractions* (`res.get_fraction(..., "state")`) come from
 theta and are always available.
@@ -115,7 +140,9 @@ silenced.
 - **Reference update (`update_reference`)** on every backend—including Torch
   CUDA—uses Numba threads over cell types. Raising `n_jobs` speeds up the
   reference update on GPU runs as well as CPU runs.
-- **NumPy Gibbs** uses `joblib` (`loky`) worker processes over samples.
+- **NumPy Gibbs** uses fused, SIMD-tiled Numba `prange` threads over samples
+  (`NumpyGibbsBackend(use_numba=True)`, the default); the legacy pure-NumPy
+  path (`use_numba=False`) uses `joblib` (`loky`) worker processes.
 - **CPU InstaPrism** caps BLAS threads to `n_jobs` via `threadpoolctl` during
   the batched dense fixed point and uses Numba threads over samples for sparse
   CSR input, tumor final theta, and expected-`Z` reconstruction.
@@ -263,7 +290,10 @@ Use `optimizer="MAP"` for the regularized reference update or
 For Gibbs, `Z` and `theta` are posterior means over retained samples and
 `theta_cv` is the empirical CV across retained samples. For InstaPrism, `Z`
 contains expected allocations (reconstructed on demand) and `theta_cv` is
-NaN-filled. `ThetaPost` contains only `theta` and `theta_cv`; the final pass
+NaN-filled — unless `compute_cv=True` was passed, in which case
+`posterior_theta_f.theta_cv` holds the empirical Gibbs posterior CVs from the
+Stage 3 conditional Gibbs pass (while initial `posterior_initial_*.theta_cv`
+remains NaN). `ThetaPost` contains only `theta` and `theta_cv`; the final pass
 does not create gene-level allocations.
 
 ### Choosing an output
@@ -410,8 +440,8 @@ input arrays.
 
 `res.learn_embedding()` requires a completed tumor-mode `SCPrism` result and
 either an `eta_prior` matrix or a previous `EmbeddingResult` in `em_result`.
-It defaults to `method="fixed_point"` (our deterministic constrained
-fixed-point E-step); pass `method="gibbs"` (or alias `"bayesprism"`) for
+It defaults to `method="fixed_point"` (a deterministic constrained fixed-point
+E-step); pass `method="gibbs"` (or alias `"bayesprism"`) for
 BayesPrism-equivalent Monte Carlo EM. When `backend` is omitted, it inherits
 the compute backend from `res`.
 
@@ -419,8 +449,11 @@ the compute backend from `res`.
 embedding = res.learn_embedding(
     eta_prior=eta_prior,
     cycle=50,
-    method="fixed_point",
-    backend="numpy",
+    method="fixed_point",      # default: constrained fixed-point E-step
+    backend=None,              # inherits res's compute backend
+    compute_cv=False,          # set True for post-convergence Gibbs omega_cv
+    cv_inference_options=None, # optional Gibbs options for the CV pass
+    n_jobs=4,
 )
 ```
 
@@ -428,20 +461,46 @@ embedding = res.learn_embedding(
 runs the same conditional EM workflow:
 
 ```python
-embedding = res.learn_embedding_nmf(n_programs=3, cycle=50)
+embedding = res.learn_embedding_nmf(
+    n_programs=5,
+    cycle=50,
+    compute_cv=True,           # optional: single Gibbs pass at convergence for omega_cv
+    n_jobs=4,
+)
 ```
+
+**How `method="fixed_point"` works:** Holding inferred non-malignant fractions
+`theta_env` and updated non-malignant profiles `psi_env` fixed, each tumor's
+residual malignant mass `tau_n = 1 - sum_e theta_{ne}` is redistributed across
+programs `eta` via batched multiplicative fixed-point iterations (matrix
+products on CPU, CUDA-graphed iterations on GPU). At convergence, expected
+malignant sufficient statistics `Z_gp` are accumulated directly via a single
+factored matrix product without materializing an `(N, G, K_prog)` tensor, and
+passed to the exact same Numba Dai–Yuan MAP M-step as `method="gibbs"`. See
+[Inference methods](inference_methods.md#constrained-fixed-point-tumor-program-embedding)
+for the equations and accuracy/speed benchmarks.
+
+**Hybrid uncertainty (`compute_cv=True`):** In conditional EM, `omega_cv` is
+the conditional posterior coefficient of variation of program weights given the
+converged program profiles `eta` and fixed non-malignant fractions `theta_env`.
+Setting `compute_cv=True` with `method="fixed_point"` runs a single
+post-convergence conditional Gibbs pass on the converged `eta` (using the
+matching compute backend, or Numba CPU Gibbs if `backend="torch_mps"`),
+recovering `omega_cv` ~15× faster than running full Gibbs inside every EM cycle.
 
 Important result semantics:
 
 - `eta_prior` and `eta` are shaped `(programs, genes)`.
 - Each row of `eta` sums to one.
 - `omega` is shaped `(samples, programs)`.
-- Each `omega` row sums to the inferred malignant fraction, not to one.
+- Each `omega` row sums to the inferred malignant fraction `tau_n`, not to one.
 - `omega_cv` (`(samples, programs)` or `None`) holds conditional posterior
   coefficients of variation for `omega`. It is always populated for
-  `method="gibbs"`; for `method="fixed_point"`, pass `compute_cv=True` (and
-  optional `cv_inference_options`) to estimate `omega_cv` via a single
-  post-convergence conditional Gibbs pass on the converged programs `eta`.
+  `method="gibbs"`, and populated for `method="fixed_point"` when
+  `compute_cv=True` (or `cv_inference_options` is passed).
+- `control_param` records `method_requested`, `method_used`, `backend_used`,
+  `compute_cv`, and (when hybrid CV ran) `cv_backend_used` and
+  `cv_inference_options`.
 - `compute_elbo=True` records every cycle; a positive integer records at that
   interval.
 - `em_result` resumes from a previous embedding result while preserving its

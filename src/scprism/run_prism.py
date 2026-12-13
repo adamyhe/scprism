@@ -701,6 +701,19 @@ def run_prism(
         ``get_exp(..., state_or_type="state")``; cell-state *fractions*
         (``get_fraction(..., "state")``) come from theta and are always
         available.
+    compute_cv:
+        When ``True`` with ``method="instaprism"`` (requires
+        ``update_gibbs=True``), run Stages 1--2 with deterministic InstaPrism
+        and Stage 3 with a single BayesPrism Gibbs pass on the matching
+        compute backend to emit posterior ``theta_cv`` in
+        ``posterior_theta_f``. Under ``method="bayesprism"``, Stage 3 already
+        runs Gibbs so ``compute_cv=True`` is a no-op unless
+        ``cv_inference_options`` is provided.
+    cv_inference_options:
+        Optional Gibbs option dictionary (e.g., ``chain_length``, ``burn_in``,
+        ``thinning``, ``seed``, ``allocation_sampler``) used for the Stage 3
+        Gibbs pass when ``compute_cv=True`` (or to override Stage 3 Gibbs
+        settings under ``method="bayesprism"``).
 
     Returns
     -------
