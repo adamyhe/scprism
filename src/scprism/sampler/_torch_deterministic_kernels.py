@@ -23,9 +23,10 @@ from ._torch_z_stats import _deterministic_z_ngk
 if _TORCH_AVAILABLE:
     from .triton_kernels import (
         triton_batch_size_supported,
+        triton_conditional_fixed_point,
         triton_fused_z,
-        triton_fused_z_tumor,
         triton_shape_supported,
+        triton_tumor_fixed_point,
     )
 
 
@@ -336,10 +337,8 @@ if _TORCH_AVAILABLE:
             and X.dtype == torch.float32
             and psi_env.shape[0] > 0
             and triton_shape_supported(psi_env.shape[0] + 1)
-            and triton_batch_size_supported(X.shape[0])
         ):
             N = X.shape[0]
-            K = psi_env.shape[0] + 1
             live = _live_gene_index(X, max_iter)
             if live is not None:
                 X = X.index_select(1, live)
@@ -350,21 +349,8 @@ if _TORCH_AVAILABLE:
             env_c = psi_env.contiguous()
             off_c = offset.reshape(N).contiguous()
             floor = _denom_floor(X.dtype)
-            theta = torch.full((N, K), 1.0 / K, device=X.device, dtype=X.dtype)
-
-            def triton_step(state):
-                (th,) = state
-                Z = triton_fused_z_tumor(mal_c, env_c, off_c, th, X_c, eps=floor)
-                eta = th * Z
-                return (eta / eta.sum(dim=1, keepdim=True).clamp(min=floor),)
-
-            (theta,) = _iterate_fixed_point(
-                triton_step,
-                (theta,),
-                max_iter,
-                tol,
-                check_every,
-                graphable=False,
+            theta = triton_tumor_fixed_point(
+                mal_c, env_c, off_c, X_c, max_iter=max_iter, tol=tol, eps=floor
             )
             return _instaprism_stats_torch(theta)
 
@@ -526,6 +512,7 @@ if _TORCH_AVAILABLE:
         alpha: float,
         check_every: int = 1,
         z_gt_only: bool = False,
+        use_triton: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]":
         """``alpha`` is accepted but unused -- see ``_instaprism_theta_values_torch``."""
         fixed_mask, free_idx, tau = _conditional_free_setup(X, phi, theta_fixed, fixed_mask)
@@ -543,30 +530,47 @@ if _TORCH_AVAILABLE:
         # Factors the allocation denominator and gene sum into K_free-sized
         # GEMMs with a loop-invariant fixed-component denominator term.
         phi_free = phi_positive[free_idx].contiguous()  # (K_free, G)
-        phi_free_T = phi_free.transpose(-2, -1)  # (G, K_free)
         denom_fixed = torch.matmul(theta_fixed[:, fixed_mask], phi_positive[fixed_mask])
         denom_fixed += floor
-        tau_col = tau.unsqueeze(1)
-        # Materialized rather than left as (N, 1): the loop below feeds it to a
-        # matmul, which will not broadcast the component axis the way the
-        # previous scatter into theta[:, free_idx] did.
-        theta_free = (tau_col / K_free).expand(-1, K_free).contiguous()
 
-        def step(state):
-            (theta_free,) = state
-            denom = torch.addmm(denom_fixed, theta_free, phi_free)  # (N, G)
-            Y = torch.div(X, denom, out=denom)  # aliases denom; read-only after
-            eta = theta_free * torch.matmul(Y, phi_free_T)  # (N, K_free)
-            eta_sum = eta.sum(dim=1, keepdim=True)
-            return (
-                torch.where(
-                    tau_col > 0,
-                    tau_col * eta / eta_sum.clamp(min=floor),
-                    0.0,
-                ),
+        if (
+            use_triton
+            and X.is_cuda
+            and X.dtype == torch.float32
+            and triton_shape_supported(K_free)
+        ):
+            theta_free = triton_conditional_fixed_point(
+                phi_free,
+                denom_fixed.contiguous(),
+                X.contiguous(),
+                tau.contiguous(),
+                max_iter=max_iter,
+                tol=tol,
+                eps=floor,
             )
+        else:
+            phi_free_T = phi_free.transpose(-2, -1)  # (G, K_free)
+            tau_col = tau.unsqueeze(1)
+            # Materialized rather than left as (N, 1): the loop below feeds it to a
+            # matmul, which will not broadcast the component axis the way the
+            # previous scatter into theta[:, free_idx] did.
+            theta_free = (tau_col / K_free).expand(-1, K_free).contiguous()
 
-        (theta_free,) = _iterate_fixed_point(step, (theta_free,), max_iter, tol, check_every)
+            def step(state):
+                (theta_free,) = state
+                denom = torch.addmm(denom_fixed, theta_free, phi_free)  # (N, G)
+                Y = torch.div(X, denom, out=denom)  # aliases denom; read-only after
+                eta = theta_free * torch.matmul(Y, phi_free_T)  # (N, K_free)
+                eta_sum = eta.sum(dim=1, keepdim=True)
+                return (
+                    torch.where(
+                        tau_col > 0,
+                        tau_col * eta / eta_sum.clamp(min=floor),
+                        0.0,
+                    ),
+                )
+
+            (theta_free,) = _iterate_fixed_point(step, (theta_free,), max_iter, tol, check_every)
 
         theta[:, free_idx] = theta_free
 

@@ -1183,6 +1183,7 @@ class TorchInstaPrismBackend:
             control.max_iter,
             control.tol,
             control.alpha,
+            use_triton=self._use_triton,
         )
         return (
             Z_NGK.cpu().numpy().astype(np.float64),
@@ -1222,6 +1223,7 @@ class TorchInstaPrismBackend:
                 control.tol,
                 control.alpha,
                 z_gt_only=True,
+                use_triton=self._use_triton,
             )
             return (
                 Z_gt.cpu().numpy().astype(np.float64),
@@ -1246,6 +1248,7 @@ class TorchInstaPrismBackend:
                 control.tol,
                 control.alpha,
                 z_gt_only=True,
+                use_triton=self._use_triton,
             )
             Z_gt_out += Z_gt_c.cpu().numpy().astype(np.float64)
             theta_out[start:end] = theta_c.cpu().numpy()

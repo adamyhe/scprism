@@ -218,3 +218,67 @@ class TestTritonKernelCorrectness:
         ) + offset[:, None, None]
         z_ref = triton_kernels.triton_fused_z(phi_dense, theta, x)
         torch.testing.assert_close(z_tumor, z_ref, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.parametrize("k_env,g,tol", [(1, 173, 0.0), (5, 317, 0.0), (5, 317, 1e-6)])
+    def test_persistent_tumor_fixed_point_matches_reference(self, k_env, g, tol):
+        from scprism.sampler.instaprism_backend import InstaPrismBackend
+        from scprism.sampler.torch_backend import TorchInstaPrismBackend
+
+        rng = np.random.default_rng(1008 + k_env)
+        n = 12
+        psi_mal = rng.dirichlet(np.ones(g), size=n)
+        psi_env = rng.dirichlet(np.ones(g), size=k_env)
+        x = rng.poisson(40, size=(n, g)).astype(np.float64)
+        x[0, :] = 0.0  # all-zero count sample edge case
+
+        opts = dict(max_iter=60, tol=tol, alpha=1e-8)
+        th_tri, _ = TorchInstaPrismBackend(
+            device="cuda", dtype=torch.float32, use_triton=True
+        ).run_all_theta_only_tumor(x, psi_mal, psi_env, opts)
+        th_torch, _ = TorchInstaPrismBackend(
+            device="cuda", dtype=torch.float32, use_triton=False
+        ).run_all_theta_only_tumor(x, psi_mal, psi_env, opts)
+        th_nb, _ = InstaPrismBackend().run_all_theta_only_tumor(x, psi_mal, psi_env, opts)
+
+        atol = 1e-5 if tol == 0.0 else 5e-5
+        np.testing.assert_allclose(th_tri, th_torch, atol=atol)
+        np.testing.assert_allclose(th_tri, th_nb, atol=atol)
+
+    @pytest.mark.parametrize("k_free,g,tol", [(1, 173, 0.0), (4, 317, 0.0), (4, 317, 1e-6)])
+    def test_persistent_conditional_fixed_point_matches_reference(self, k_free, g, tol):
+        from scprism.sampler.instaprism_backend import InstaPrismBackend
+        from scprism.sampler.torch_backend import TorchInstaPrismBackend
+
+        rng = np.random.default_rng(1020 + k_free)
+        n, k_env = 12, 3
+        k = k_free + k_env
+        phi = rng.dirichlet(np.ones(g), size=k)
+        x = rng.poisson(40, size=(n, g)).astype(np.float64)
+        fixed_mask = np.array([False] * k_free + [True] * k_env, dtype=bool)
+        theta_fixed = np.zeros((n, k), dtype=np.float64)
+        theta_fixed[:, fixed_mask] = rng.uniform(0.05, 0.2, size=(n, k_env))
+        theta_fixed[0, fixed_mask] = [0.4, 0.3, 0.3]  # zero free mass row (tau == 0)
+
+        opts = dict(max_iter=60, tol=tol, alpha=1e-8)
+        be_tri = TorchInstaPrismBackend(device="cuda", dtype=torch.float32, use_triton=True)
+        be_ref = TorchInstaPrismBackend(device="cuda", dtype=torch.float32, use_triton=False)
+        be_nb = InstaPrismBackend()
+
+        Z_tri, th_tri, _, _ = be_tri.run_all_joint_conditional(x, phi, opts, theta_fixed, fixed_mask)
+        Z_ref, th_ref, _, _ = be_ref.run_all_joint_conditional(x, phi, opts, theta_fixed, fixed_mask)
+        _, th_nb, _, _ = be_nb.run_all_joint_conditional(x, phi, opts, theta_fixed, fixed_mask)
+
+        atol = 1e-5 if tol == 0.0 else 5e-5
+        np.testing.assert_array_equal(th_tri[0, ~fixed_mask], 0.0)
+        np.testing.assert_allclose(th_tri, th_ref, atol=atol)
+        np.testing.assert_allclose(th_tri, th_nb, atol=atol)
+        np.testing.assert_allclose(Z_tri, Z_ref, rtol=1e-4, atol=1e-3)
+
+        Zgt_tri, ths_tri, _, _ = be_tri.run_all_joint_conditional_stats(
+            x, phi, opts, theta_fixed, fixed_mask
+        )
+        Zgt_ref, ths_ref, _, _ = be_ref.run_all_joint_conditional_stats(
+            x, phi, opts, theta_fixed, fixed_mask
+        )
+        np.testing.assert_allclose(ths_tri, ths_ref, atol=atol)
+        np.testing.assert_allclose(Zgt_tri, Zgt_ref, rtol=1e-4, atol=1e-3)
