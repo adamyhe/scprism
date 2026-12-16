@@ -24,6 +24,14 @@ except ImportError:
     _TORCH_AVAILABLE = False
     _CUDA_EXT_READY = False
 
+    class _MissingTorch:
+        """Stand-in so collection-time parametrize decorators resolve without torch."""
+
+        def __getattr__(self, name: str) -> str:
+            return f"torch.{name} (unavailable)"
+
+    torch = _MissingTorch()  # type: ignore[assignment]
+
 torch_only = pytest.mark.skipif(not _TORCH_AVAILABLE, reason="torch not installed")
 cuda_ext_only = pytest.mark.skipif(
     not _CUDA_EXT_READY, reason="NVIDIA CUDA + nvcc not available"
