@@ -21,6 +21,12 @@ from ._torch_optional import _TORCH_AVAILABLE, torch
 from ._torch_z_stats import _deterministic_z_ngk
 
 if _TORCH_AVAILABLE:
+    from .cuda_ext import (
+        cuda_ext_shape_supported,
+        cuda_instaprism_conditional,
+        cuda_instaprism_shared,
+        cuda_instaprism_tumor,
+    )
     from .triton_kernels import (
         triton_batch_size_supported,
         triton_conditional_fixed_point,
@@ -321,6 +327,7 @@ if _TORCH_AVAILABLE:
         check_every: int = 1,
         step_fn: "Any | None" = None,
         use_triton: bool = False,
+        use_cuda_ext: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor]":
         """Tumor-mode theta-only InstaPrism.
 
@@ -330,6 +337,31 @@ if _TORCH_AVAILABLE:
         use is the per-sample offset instead.
         """
         offset = _instaprism_tumor_offset(psi_mal, psi_env)
+        if (
+            use_cuda_ext
+            and step_fn is None
+            and X.is_cuda
+            and X.dtype in (torch.float32, torch.float64)
+            and psi_env.shape[0] > 0
+            and cuda_ext_shape_supported(psi_env.shape[0] + 1)
+        ):
+            N = X.shape[0]
+            live = _live_gene_index(X, max_iter)
+            if live is not None:
+                X = X.index_select(1, live)
+                psi_mal = psi_mal.index_select(1, live)
+                psi_env = psi_env.index_select(1, live)
+            floor = _denom_floor(X.dtype)
+            theta = cuda_instaprism_tumor(
+                psi_mal.contiguous(),
+                psi_env.contiguous(),
+                offset.reshape(N).contiguous(),
+                X.contiguous(),
+                max_iter=max_iter,
+                tol=tol,
+                eps=floor,
+            )
+            return _instaprism_stats_torch(theta)
         if (
             use_triton
             and step_fn is None
@@ -382,6 +414,7 @@ if _TORCH_AVAILABLE:
         use_triton: bool = False,
         check_every: int = 1,
         step_fn: "Any | None" = None,
+        use_cuda_ext: bool = False,
     ) -> "torch.Tensor":
         """InstaPrism fixed-point update on the positive-offset reference.
 
@@ -411,6 +444,21 @@ if _TORCH_AVAILABLE:
         floor = _denom_floor(dtype)
 
         shared_phi = phi_positive.ndim == 2
+        if (
+            use_cuda_ext
+            and shared_phi
+            and step_fn is None
+            and X.is_cuda
+            and dtype in (torch.float32, torch.float64)
+            and cuda_ext_shape_supported(K)
+        ):
+            return cuda_instaprism_shared(
+                X.contiguous(),
+                phi_positive.contiguous(),
+                max_iter=max_iter,
+                tol=tol,
+                eps=floor,
+            )
         triton_ok = (
             use_triton
             and not shared_phi
@@ -463,6 +511,7 @@ if _TORCH_AVAILABLE:
         check_every: int = 1,
         step_fn: "Any | None" = None,
         z_fn: "Any | None" = None,
+        use_cuda_ext: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]":
         phi_positive = _instaprism_phi_torch(phi)
         theta = _instaprism_theta_values_torch(
@@ -474,6 +523,7 @@ if _TORCH_AVAILABLE:
             use_triton=use_triton,
             check_every=check_every,
             step_fn=step_fn,
+            use_cuda_ext=use_cuda_ext,
         )
         theta, theta_cv = _instaprism_stats_torch(theta)
         Z_NGK = (z_fn or _deterministic_z_ngk)(phi_positive.transpose(-2, -1), theta, X)
@@ -489,6 +539,7 @@ if _TORCH_AVAILABLE:
         check_every: int = 1,
         step_fn: "Any | None" = None,
         z_fn: "Any | None" = None,
+        use_cuda_ext: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor]":
         theta = _instaprism_theta_values_torch(
             X,
@@ -499,6 +550,7 @@ if _TORCH_AVAILABLE:
             use_triton=use_triton,
             check_every=check_every,
             step_fn=step_fn,
+            use_cuda_ext=use_cuda_ext,
         )
         return _instaprism_stats_torch(theta)
 
@@ -513,6 +565,7 @@ if _TORCH_AVAILABLE:
         check_every: int = 1,
         z_gt_only: bool = False,
         use_triton: bool = False,
+        use_cuda_ext: bool = False,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]":
         """``alpha`` is accepted but unused -- see ``_instaprism_theta_values_torch``."""
         fixed_mask, free_idx, tau = _conditional_free_setup(X, phi, theta_fixed, fixed_mask)
@@ -534,6 +587,21 @@ if _TORCH_AVAILABLE:
         denom_fixed += floor
 
         if (
+            use_cuda_ext
+            and X.is_cuda
+            and dtype in (torch.float32, torch.float64)
+            and cuda_ext_shape_supported(K_free)
+        ):
+            theta_free = cuda_instaprism_conditional(
+                phi_free,
+                denom_fixed.contiguous(),
+                X.contiguous(),
+                tau.contiguous(),
+                max_iter=max_iter,
+                tol=tol,
+                eps=floor,
+            )
+        elif (
             use_triton
             and X.is_cuda
             and X.dtype == torch.float32
