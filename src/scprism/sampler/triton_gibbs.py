@@ -227,7 +227,7 @@ if _TRITON_AVAILABLE:
 
     @triton.jit
     def _poisson(lam, key, offs):
-        """Per-lane Poisson(lam): zero-squeezed CDF inversion for ``lam < 10``, PTRS (Hormann 1993) for ``lam >= 10``.
+        """Per-lane Poisson(lam): zero-squeezed inversion (``lam < 10``) and PTRS (``lam >= 10``).
 
         Mirrors ATen's ``sample_poisson`` in pure float32 (no fp64 ``lgamma``,
         which stalls consumer GPUs). The PTRS slow-path log-PMF

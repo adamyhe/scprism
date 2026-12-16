@@ -193,7 +193,9 @@ def test_instaprism_tumor_and_conditional_csr_match_dense(n_jobs):
     backend = InstaPrismBackend()
     ctrl = dict(max_iter=35, tol=1e-9, alpha=1e-8)
 
-    th_tum_dense, _ = backend.run_all_theta_only_tumor(X_dense, psi_mal, psi_env, ctrl, n_jobs=n_jobs)
+    th_tum_dense, _ = backend.run_all_theta_only_tumor(
+        X_dense, psi_mal, psi_env, ctrl, n_jobs=n_jobs
+    )
     th_tum_csr, _ = backend.run_all_theta_only_tumor(X_csr, psi_mal, psi_env, ctrl, n_jobs=n_jobs)
     np.testing.assert_array_equal(th_tum_csr, th_tum_dense)
 

@@ -151,11 +151,12 @@ def sample_joint_conditional_gibbs(
         theta_cv = np.sqrt(theta2_sum / n_retained - theta_mean**2) / theta_mean
     theta_cv[fixed_mask] = 0.0
 
+    elbo_out = (elbo / n_retained) if (compute_elbo and allocation_sampler == "exact") else 0.0
     return SamplerResult(
         Z=Z_sum / n_retained,
         theta=theta_mean,
         theta_cv=theta_cv,
-        elbo_constant=(elbo / n_retained) if (compute_elbo and allocation_sampler == "exact") else 0.0,
+        elbo_constant=elbo_out,
     )
 
 

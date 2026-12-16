@@ -733,7 +733,15 @@ def expected_z_stats(
         data_f64 = np.asarray(csr.data, dtype=np.float64)
         if n_jobs == 1 or n_samples <= 1 or not _parallel_is_safe():
             Z_gt: np.ndarray = _expected_z_stats_batch_csr_serial_nb(
-                csr.indptr, csr.indices, data_f64, phi_gk, theta_NK, order, starts, mal_idx, Z_ng_mal
+                csr.indptr,
+                csr.indices,
+                data_f64,
+                phi_gk,
+                theta_NK,
+                order,
+                starts,
+                mal_idx,
+                Z_ng_mal,
             )
         else:
             workers = set_numba_threads(min(n_jobs, n_samples))

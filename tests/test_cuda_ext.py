@@ -168,7 +168,10 @@ class TestCudaExtGibbsHardware:
         psi_env /= psi_env.sum(axis=1, keepdims=True)
         th_tum_true = rng.dirichlet(np.ones(4), size=6)
         X_tum = np.array(
-            [rng.poisson(th_tum_true[n] @ np.vstack([psi_mal[n], psi_env]) * 15_000) for n in range(6)],
+            [
+                rng.poisson(th_tum_true[n] @ np.vstack([psi_mal[n], psi_env]) * 15_000)
+                for n in range(6)
+            ],
             dtype=np.float64,
         )
         th_tum, cv_tum = be.run_all_theta_only_tumor(X_tum, psi_mal, psi_env, opts)
@@ -269,9 +272,11 @@ class TestCudaExtInstaPrismHardware:
         Z_nb, th_c_nb, _, _ = be_nb.run_all_joint_conditional(X, phi, opts, tf, fm)
         np.testing.assert_array_equal(th_c_ext[1, ~fm], 0.0)
         np.testing.assert_allclose(th_c_ext, th_c_nb, atol=atol)
-        np.testing.assert_allclose(Z_ext, Z_nb, rtol=1e-4 if dtype == torch.float32 else 1e-10, atol=1e-3 if dtype == torch.float32 else 1e-10)
+        z_rtol = 1e-4 if dtype == torch.float32 else 1e-10
+        z_atol = 1e-3 if dtype == torch.float32 else 1e-10
+        np.testing.assert_allclose(Z_ext, Z_nb, rtol=z_rtol, atol=z_atol)
 
         Zgt_ext, th_cs_ext, _, _ = be_ext.run_all_joint_conditional_stats(X, phi, opts, tf, fm)
         Zgt_nb, th_cs_nb, _, _ = be_nb.run_all_joint_conditional_stats(X, phi, opts, tf, fm)
         np.testing.assert_allclose(th_cs_ext, th_cs_nb, atol=atol)
-        np.testing.assert_allclose(Zgt_ext, Zgt_nb, rtol=1e-4 if dtype == torch.float32 else 1e-10, atol=1e-3 if dtype == torch.float32 else 1e-10)
+        np.testing.assert_allclose(Zgt_ext, Zgt_nb, rtol=z_rtol, atol=z_atol)

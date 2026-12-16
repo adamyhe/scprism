@@ -176,7 +176,7 @@ def get_cpp_extension(name: str = "scprism_cuda_ext") -> Any:
     """Return a :class:`torch.utils.cpp_extension.CUDAExtension` for AOT builds."""
     from torch.utils.cpp_extension import CUDAExtension
 
-    return CUDAExtension(
+    return CUDAExtension(  # type: ignore[no-untyped-call]
         name=name,
         sources=[str(_KERNEL_SRC)],
         extra_compile_args={
@@ -396,8 +396,16 @@ def cuda_gibbs_shared(
         if state_to_type is not None
         else None
     )
-    tf_c = theta_fixed.to(device=X.device, dtype=dtype).contiguous() if theta_fixed is not None else None
-    fm_c = fixed_mask.to(device=X.device, dtype=torch.uint8).contiguous() if fixed_mask is not None else None
+    tf_c = (
+        theta_fixed.to(device=X.device, dtype=dtype).contiguous()
+        if theta_fixed is not None
+        else None
+    )
+    fm_c = (
+        fixed_mask.to(device=X.device, dtype=torch.uint8).contiguous()
+        if fixed_mask is not None
+        else None
+    )
 
     if not accumulate_z:
         z_mode = 0

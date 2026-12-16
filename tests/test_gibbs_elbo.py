@@ -105,7 +105,9 @@ def test_numba_exact_joint_and_conditional_elbo_analytical(n_jobs):
     # Poisson mode keeps ELBO at 0.0 even when compute_elbo=True.
     opts_p = dict(opts, allocation_sampler="poisson")
     assert be_nb.run_all_joint(X, phi, opts_p, compute_elbo=True)[3] == 0.0
-    assert be_nb.run_all_joint_conditional_stats(X, phi, opts_p, tf, fm, compute_elbo=True)[3] == 0.0
+    assert (
+        be_nb.run_all_joint_conditional_stats(X, phi, opts_p, tf, fm, compute_elbo=True)[3] == 0.0
+    )
 
 
 @torch_only

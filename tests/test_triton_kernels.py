@@ -264,8 +264,12 @@ class TestTritonKernelCorrectness:
         be_ref = TorchInstaPrismBackend(device="cuda", dtype=torch.float32, use_triton=False)
         be_nb = InstaPrismBackend()
 
-        Z_tri, th_tri, _, _ = be_tri.run_all_joint_conditional(x, phi, opts, theta_fixed, fixed_mask)
-        Z_ref, th_ref, _, _ = be_ref.run_all_joint_conditional(x, phi, opts, theta_fixed, fixed_mask)
+        Z_tri, th_tri, _, _ = be_tri.run_all_joint_conditional(
+            x, phi, opts, theta_fixed, fixed_mask
+        )
+        Z_ref, th_ref, _, _ = be_ref.run_all_joint_conditional(
+            x, phi, opts, theta_fixed, fixed_mask
+        )
         _, th_nb, _, _ = be_nb.run_all_joint_conditional(x, phi, opts, theta_fixed, fixed_mask)
 
         atol = 1e-5 if tol == 0.0 else 5e-5

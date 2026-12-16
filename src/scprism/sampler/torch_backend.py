@@ -288,7 +288,9 @@ class TorchGibbsBackend:
             if _compile:
                 ext_reason = "compile=True was also requested"
             elif not cuda_ext_supported(self.device):
-                ext_reason = "it needs nvcc and an NVIDIA CUDA device with compute capability >= 6.0"
+                ext_reason = (
+                    "it needs nvcc and an NVIDIA CUDA device with compute capability >= 6.0"
+                )
             elif self.dtype not in (torch.float32, torch.float64):
                 ext_reason = f"it computes in float32 or float64, not {self.dtype}"
             if ext_reason is None:
@@ -1127,7 +1129,9 @@ class TorchInstaPrismBackend:
             if _compile:
                 ext_reason = "compile=True was also requested"
             elif not cuda_ext_supported(self.device):
-                ext_reason = "it needs nvcc and an NVIDIA CUDA device with compute capability >= 6.0"
+                ext_reason = (
+                    "it needs nvcc and an NVIDIA CUDA device with compute capability >= 6.0"
+                )
             elif self.dtype not in (torch.float32, torch.float64):
                 ext_reason = f"it computes in float32 or float64, not {self.dtype}"
             if ext_reason is None:
