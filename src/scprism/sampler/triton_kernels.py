@@ -365,10 +365,11 @@ if _TRITON_AVAILABLE:
 
     @triton.autotune(
         configs=[
-            triton.Config({"BLOCK_G": 256}, num_warps=4),
-            triton.Config({"BLOCK_G": 512}, num_warps=4),
-            triton.Config({"BLOCK_G": 1024}, num_warps=8),
-            triton.Config({"BLOCK_G": 2048}, num_warps=8),
+            triton.Config({"BLOCK_G": 128}, num_warps=2, num_stages=2),
+            triton.Config({"BLOCK_G": 256}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_G": 512}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_G": 1024}, num_warps=8, num_stages=2),
+            triton.Config({"BLOCK_G": 2048}, num_warps=8, num_stages=3),
         ],
         key=["G", "K_env"],
     )
@@ -413,16 +414,15 @@ if _TRITON_AVAILABLE:
         mal_row = psi_mal_ptr + pid_n * stride_mal_n
         x_row = x_ptr + pid_n * stride_x_n
 
-        it = 0
-        active = 1
-        while (it < max_iter) & (active != 0):
-            acc_mal = 0.0
-            acc_env = tl.zeros((BLOCK_K_ENV,), dtype=tl.float32)
-            for g_start in range(0, G, BLOCK_G):
-                g_offsets = g_start + tl.arange(0, BLOCK_G)
-                g_mask = g_offsets < G
-                x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
-                if tl.max(x, axis=0) > 0.0:
+        if CHECK_TOL:
+            it = 0
+            active = 1
+            while (it < max_iter) & (active != 0):
+                acc_mal = 0.0
+                acc_env = tl.zeros((BLOCK_K_ENV,), dtype=tl.float32)
+                for g_start in range(0, G, BLOCK_G):
+                    g_offsets = g_start + tl.arange(0, BLOCK_G)
+                    g_mask = g_offsets < G
                     mal_g = tl.load(mal_row + g_offsets * stride_mal_g, mask=g_mask, other=0.0)
                     mal_g = tl.where(g_mask, mal_g + off_n, 0.0)
                     env_ptrs = (
@@ -434,22 +434,49 @@ if _TRITON_AVAILABLE:
                     env_tile = tl.load(env_ptrs, mask=valid_kg, other=0.0)
                     env_tile = tl.where(valid_kg, env_tile + off_n, 0.0)
                     denom = mal_g * th_mal + tl.sum(env_tile * th_env[:, None], axis=0)
+                    x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
                     y = x / tl.maximum(denom, eps)
                     acc_mal += tl.sum(mal_g * y, axis=0)
                     acc_env += tl.sum(env_tile * y[None, :], axis=1)
-            eta_mal = th_mal * acc_mal
-            eta_env = th_env * acc_env
-            eta_sum = tl.maximum(eta_mal + tl.sum(eta_env, axis=0), eps)
-            new_mal = eta_mal / eta_sum
-            new_env = tl.where(k_mask, eta_env / eta_sum, 0.0)
-            if CHECK_TOL:
+                eta_mal = th_mal * acc_mal
+                eta_env = th_env * acc_env
+                eta_sum = tl.maximum(eta_mal + tl.sum(eta_env, axis=0), eps)
+                new_mal = eta_mal / eta_sum
+                new_env = tl.where(k_mask, eta_env / eta_sum, 0.0)
                 diff_mal = tl.abs(new_mal - th_mal)
                 diff_env = tl.max(tl.abs(new_env - th_env), axis=0)
                 if tl.maximum(diff_mal, diff_env) < tol:
                     active = 0
-            th_mal = new_mal
-            th_env = new_env
-            it += 1
+                th_mal = new_mal
+                th_env = new_env
+                it += 1
+        else:
+            for _ in range(max_iter):
+                acc_mal = 0.0
+                acc_env = tl.zeros((BLOCK_K_ENV,), dtype=tl.float32)
+                for g_start in range(0, G, BLOCK_G):
+                    g_offsets = g_start + tl.arange(0, BLOCK_G)
+                    g_mask = g_offsets < G
+                    mal_g = tl.load(mal_row + g_offsets * stride_mal_g, mask=g_mask, other=0.0)
+                    mal_g = tl.where(g_mask, mal_g + off_n, 0.0)
+                    env_ptrs = (
+                        psi_env_ptr
+                        + k_offsets[:, None] * stride_env_k
+                        + g_offsets[None, :] * stride_env_g
+                    )
+                    valid_kg = k_mask[:, None] & g_mask[None, :]
+                    env_tile = tl.load(env_ptrs, mask=valid_kg, other=0.0)
+                    env_tile = tl.where(valid_kg, env_tile + off_n, 0.0)
+                    denom = mal_g * th_mal + tl.sum(env_tile * th_env[:, None], axis=0)
+                    x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
+                    y = x / tl.maximum(denom, eps)
+                    acc_mal += tl.sum(mal_g * y, axis=0)
+                    acc_env += tl.sum(env_tile * y[None, :], axis=1)
+                eta_mal = th_mal * acc_mal
+                eta_env = th_env * acc_env
+                eta_sum = tl.maximum(eta_mal + tl.sum(eta_env, axis=0), eps)
+                th_mal = eta_mal / eta_sum
+                th_env = tl.where(k_mask, eta_env / eta_sum, 0.0)
 
         tl.store(theta_out_ptr + pid_n * stride_th_n, th_mal)
         tl.store(
@@ -460,10 +487,11 @@ if _TRITON_AVAILABLE:
 
     @triton.autotune(
         configs=[
-            triton.Config({"BLOCK_G": 256}, num_warps=4),
-            triton.Config({"BLOCK_G": 512}, num_warps=4),
-            triton.Config({"BLOCK_G": 1024}, num_warps=8),
-            triton.Config({"BLOCK_G": 2048}, num_warps=8),
+            triton.Config({"BLOCK_G": 128}, num_warps=2, num_stages=2),
+            triton.Config({"BLOCK_G": 256}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_G": 512}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_G": 1024}, num_warps=8, num_stages=2),
+            triton.Config({"BLOCK_G": 2048}, num_warps=8, num_stages=3),
         ],
         key=["G", "K_free"],
     )
@@ -508,15 +536,14 @@ if _TRITON_AVAILABLE:
         df_row = denom_fix_ptr + pid_n * stride_df_n
         x_row = x_ptr + pid_n * stride_x_n
 
-        it = 0
-        active = 1
-        while (it < max_iter) & (active != 0):
-            acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
-            for g_start in range(0, G, BLOCK_G):
-                g_offsets = g_start + tl.arange(0, BLOCK_G)
-                g_mask = g_offsets < G
-                x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
-                if tl.max(x, axis=0) > 0.0:
+        if CHECK_TOL:
+            it = 0
+            active = 1
+            while (it < max_iter) & (active != 0):
+                acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+                for g_start in range(0, G, BLOCK_G):
+                    g_offsets = g_start + tl.arange(0, BLOCK_G)
+                    g_mask = g_offsets < G
                     df = tl.load(df_row + g_offsets * stride_df_g, mask=g_mask, other=0.0)
                     pf = tl.load(
                         phi_free_ptr
@@ -526,16 +553,37 @@ if _TRITON_AVAILABLE:
                         other=0.0,
                     )
                     denom = df + tl.sum(pf * th[:, None], axis=0)
+                    x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
                     y = x / tl.maximum(denom, eps)
                     acc += tl.sum(pf * y[None, :], axis=1)
-            eta = th * acc
-            eta_sum = tl.maximum(tl.sum(eta, axis=0), eps)
-            new_th = tl.where(k_mask, tau_n * (eta / eta_sum), 0.0)
-            if CHECK_TOL:
+                eta = th * acc
+                eta_sum = tl.maximum(tl.sum(eta, axis=0), eps)
+                new_th = tl.where(k_mask, tau_n * (eta / eta_sum), 0.0)
                 if tl.max(tl.abs(new_th - th), axis=0) < tol:
                     active = 0
-            th = new_th
-            it += 1
+                th = new_th
+                it += 1
+        else:
+            for _ in range(max_iter):
+                acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+                for g_start in range(0, G, BLOCK_G):
+                    g_offsets = g_start + tl.arange(0, BLOCK_G)
+                    g_mask = g_offsets < G
+                    df = tl.load(df_row + g_offsets * stride_df_g, mask=g_mask, other=0.0)
+                    pf = tl.load(
+                        phi_free_ptr
+                        + k_offsets[:, None] * stride_pf_k
+                        + g_offsets[None, :] * stride_pf_g,
+                        mask=k_mask[:, None] & g_mask[None, :],
+                        other=0.0,
+                    )
+                    denom = df + tl.sum(pf * th[:, None], axis=0)
+                    x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
+                    y = x / tl.maximum(denom, eps)
+                    acc += tl.sum(pf * y[None, :], axis=1)
+                eta = th * acc
+                eta_sum = tl.maximum(tl.sum(eta, axis=0), eps)
+                th = tl.where(k_mask, tau_n * (eta / eta_sum), 0.0)
 
         tl.store(
             theta_out_ptr + pid_n * stride_th_n + k_offsets * stride_th_k,
