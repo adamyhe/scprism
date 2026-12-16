@@ -2253,3 +2253,20 @@ class TestChunkSizeValidation:
         default_theta, _ = backend.run_all_theta_only(X, phi, dict(options))
         pinned_theta, _ = backend.run_all_theta_only(X, phi, dict(options, chunk_size=64))
         np.testing.assert_allclose(default_theta, pinned_theta, atol=1e-6)
+
+
+@cuda_only
+def test_instaprism_use_triton_none_auto_enables():
+    """Passing use_triton=None (auto) must match use_triton=True on supported CUDA."""
+    from scprism.sampler.triton_kernels import triton_kernels_supported
+
+    be_default = TorchInstaPrismBackend(device="cuda")
+    be_none = TorchInstaPrismBackend(device="cuda", use_triton=None)
+    be_true = TorchInstaPrismBackend(device="cuda", use_triton=True)
+    be_false = TorchInstaPrismBackend(device="cuda", use_triton=False)
+
+    expected = triton_kernels_supported(torch.device("cuda"))
+    assert be_default._use_triton is expected
+    assert be_none._use_triton is expected
+    assert be_true._use_triton is expected
+    assert be_false._use_triton is False

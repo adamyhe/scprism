@@ -1089,8 +1089,9 @@ class TorchInstaPrismBackend:
     compile:
         Wrap core functions with ``torch.compile`` for op fusion (default False).
     use_triton:
-        Use hand-tuned Triton batched matvec kernels for large per-sample
-        tumor-mode batches on Volta+ CUDA GPUs (default True).
+        Use hand-tuned Triton batched matvec and persistent fixed-point
+        kernels on Volta+ CUDA GPUs (default ``None`` / ``True`` to auto-enable
+        when supported; ``False`` disables Triton).
     tol:
         Convergence tolerance on max absolute change in theta per iteration.
         ``0.0`` (default, matching R InstaPrism's fixed iteration count) runs
@@ -1106,7 +1107,7 @@ class TorchInstaPrismBackend:
         device: str | None = None,
         dtype: "torch.dtype | None" = None,
         compile: bool = False,
-        use_triton: bool = True,
+        use_triton: bool | None = None,
         tol: float = 0.0,
         check_every: int | None = None,
         use_cuda_ext: bool | None = None,
@@ -1144,15 +1145,16 @@ class TorchInstaPrismBackend:
                     stacklevel=2,
                 )
 
+        use_triton_enabled = True if use_triton is None else bool(use_triton)
         self._use_triton = (
             not self._use_cuda_ext
-            and use_triton
+            and use_triton_enabled
             and not _compile
             and triton_kernels_supported(self.device)
         )
         if (
             use_cuda_ext is None
-            and use_triton
+            and use_triton_enabled
             and not _compile
             and self.dtype in (torch.float32, torch.float64)
             and cuda_ext_supported(self.device)
