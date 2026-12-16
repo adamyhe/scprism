@@ -20,7 +20,7 @@ uncertainty estimation (`compute_cv=True`)**.
   emit final posterior coefficients of variation (`theta_cv`).
 - **Constrained fixed-point tumor embedding (`learn_embedding(method="fixed_point")`)**:
   default deterministic E-step for conditional-EM malignant program learning,
-  matching 20-cycle Gibbs Monte Carlo EM (`r = 0.9999`) ~55× faster on GPU,
+  matching 20-cycle Gibbs Monte Carlo EM (`r = 0.9999`) ~71× faster on GPU,
   with optional `compute_cv=True` to emit `omega_cv` via a single
   post-convergence conditional Gibbs pass.
 
@@ -49,13 +49,13 @@ NaN-filled unless `compute_cv=True` is enabled.
 - **Fast fractions + posterior uncertainty (`theta_cv` / `omega_cv`):**
   Pass `compute_cv=True` on `prism.run(method="instaprism", compute_cv=True)`
   and `res.learn_embedding(method="fixed_point", compute_cv=True)`. Runs
-  7–15× faster than full Gibbs (~1.0 s deconvolution and ~2.4 s 20-cycle
-  embedding on a single GPU; ~43 s and ~74 s on 8 CPU threads) while matching
-  full Gibbs posterior CVs (`ρ = 0.994–0.9996`).
+  7–15× faster than full Gibbs (~0.92 s deconvolution and ~2.1 s 20-cycle
+  embedding on a single GPU; ~44 s and ~76 s on 8 CPU threads) while matching
+  full Gibbs posterior CVs (`ρ = 0.993–0.9996`).
 - **Exact R BayesPrism parity or cell-state posterior distributions:**
   Use full `method="bayesprism"` with `allocation_sampler="exact"` (and
   `method="gibbs"` for embedding). On NVIDIA CUDA GPUs, fused Triton kernels
-  finish full 169-sample TCGA-GBM deconvolution in ~8 s; on CPU, fused Numba
+  finish full 169-sample TCGA-GBM deconvolution in ~7.1 s; on CPU, fused Numba
   kernels finish in ~5.3 min (11.5× faster than 8-core R BayesPrism).
 - **Faster full Gibbs when ~4% CV inflation is acceptable:**
   Pass `inference_options={"allocation_sampler": "poisson"}` for a 1.3–1.7×
@@ -94,14 +94,21 @@ device explicitly.
 - **NVIDIA CUDA**: supported by both `"bayesprism"` and `"instaprism"` via
   `backend="torch"` / `"torch_cuda"`.
   - `TorchGibbsBackend` automatically uses fused Triton kernels for both
-    exact-multinomial and Poisson allocation plus the Gamma/Dirichlet update on
-    NVIDIA CUDA compute capability >= 7.0 in `float32` (`compile=False`), giving
-    ~26x faster exact Gibbs and ~8x faster Poisson Gibbs than eager PyTorch with
-    ~6x less GPU VRAM while avoiding `(N, G, K)` allocation tensors.
+    exact-multinomial and Poisson allocation (BINV/BTRS and CDF-inversion/PTRS
+    with Bernoulli/exponential zero-squeezes and optional exact ELBO) plus the
+    Gamma/Dirichlet update on NVIDIA CUDA compute capability >= 7.0 in
+    `float32` (`compile=False`), giving ~26x faster exact Gibbs and ~8x faster
+    Poisson Gibbs than eager PyTorch with ~6x less GPU VRAM while avoiding
+    `(N, G, K)` allocation tensors. Non-Triton PyTorch Gibbs paths also support
+    direct cell-type-merged `Z` accumulation when `keep_cell_state_z=False`.
   - `TorchInstaPrismBackend` uses CUDA graphs for shared-reference fixed-point
-    blocks and a factored Triton kernel (`triton_fused_z_tumor`) for large
-    tumor-mode cohorts (`N >= 500`) so no `(N, C, G)` reference tensor is
-    materialized.
+    blocks and single-launch persistent Triton fixed-point kernels for
+    tumor-mode final passes and conditional tumor-program embedding so no
+    `(N, C, G)` reference tensor is materialized.
+  - Both Torch GPU backends also include an optional single-launch warp-parallel
+    CUDA C++ extension (`use_cuda_ext=True`, or auto-selected for `float64`
+    CUDA or non-Triton NVIDIA GPUs with compute capability >= 6.0 when `nvcc`
+    is available).
 - **AMD ROCm**: PyTorch's ROCm builds reuse the `torch.cuda` API, so
   `backend="torch"` / `"torch_cuda"` targets AMD GPUs transparently when a ROCm
   build of `torch` is installed (untested on ROCm hardware in this project;
@@ -159,7 +166,7 @@ seeding, portable LLVM vectorization across x86 and ARM CPUs, and zero
 `(N, G, K_state)` materialization when `keep_cell_state_z=False` (~11.5–19.8×
 faster than 8-core R BayesPrism on CPU). `TorchGibbsBackend` targets the same
 posterior in batched tensor operations (using fused Triton kernels by default
-on NVIDIA Volta+ GPUs in `float32`, ~456–582× faster than R BayesPrism).
+on NVIDIA Volta+ GPUs in `float32`, ~517–577× faster than R BayesPrism).
 
 ## Poisson Gibbs
 
@@ -231,8 +238,8 @@ Z_gp = eta_pg * sum_{n=1}^N (omega_np * X_ng / d_ng)
 BayesPrism's Monte Carlo EM Gibbs E-step (`method="gibbs"`). On 20-cycle
 TCGA-GBM embedding (`K_prog=5`, `N=169`), `method="fixed_point"` matches
 20-cycle exact Gibbs MCEM to `r = 0.99992` on program weights `omega` and
-`r = 0.99989` on log-profiles `log(1 + 1e6 * eta)` while running ~55× faster on
-GPU (0.65 s vs. 35.9 s) and finishing in ~3.7 s on 8 CPU threads.
+`r = 0.99989` on log-profiles `log(1 + 1e6 * eta)` while running ~71× faster on
+GPU (0.46 s vs. 32.9 s) and finishing in ~3.6 s on 8 CPU threads.
 
 ## Hybrid fixed-point inference with conditional Gibbs uncertainty (`compute_cv=True`)
 
@@ -248,19 +255,19 @@ Passing `compute_cv=True` unlocks a unified hybrid path across both workflows:
 1. **Deconvolution (`prism.run(method="instaprism", compute_cv=True)`):**
    Stages 1–2 run fast deterministic InstaPrism and MAP/MLE reference updating,
    then Stage 3 runs a single BayesPrism Gibbs pass to emit final `theta_f` and
-   `theta_cv`. On TCGA-GBM, this runs 7.4–7.7× faster than full Gibbs (1.04 s
-   on GPU, 43.1 s on 8 CPU threads) while closely matching full Gibbs
-   `theta_cv` (`ρ = 0.994` vs. R BayesPrism; matched-seed GPU `ρ = 0.9996`,
-   median ratio `1.001`). Note that InstaPrism's positive reference offset
+   `theta_cv`. On TCGA-GBM, this runs 7.2–7.7× faster than full Gibbs (0.92 s
+   on GPU, 44.5 s on 8 CPU threads) while closely matching full Gibbs
+   `theta_cv` (`ρ = 0.994` vs. R BayesPrism; independent-seed GPU `ρ = 0.996`,
+   median ratio `1.000`). Note that InstaPrism's positive reference offset
    slightly shifts the updated `psi_hat` relative to full Gibbs
    (`max|Δtheta_f| = 2.8e-3` vs. `3.5e-4` for full Gibbs).
 2. **Tumor embedding (`res.learn_embedding(method="fixed_point", compute_cv=True)`):**
    Runs all EM cycles with the constrained fixed-point E-step to obtain
    converged `eta_hat` and `omega`, then runs a single post-convergence
    conditional Gibbs pass at `eta_hat` to emit `omega_cv`. On 20-cycle
-   TCGA-GBM embedding, this runs 14.7× faster than 20-cycle GPU Gibbs (2.44 s
-   vs. 35.8 s) and matches 20-cycle Gibbs `omega_cv` (matched-seed GPU
-   `ρ = 0.999`, median ratio `0.998`).
+   TCGA-GBM embedding, this runs 15.3× faster than 20-cycle GPU Gibbs (2.10 s
+   vs. 32.2 s) and matches 20-cycle Gibbs `omega_cv` (independent-seed GPU
+   `ρ = 0.988`, median ratio `1.003`).
 
 As in BayesPrism Stage 3, both `theta_cv` and `omega_cv` quantify conditional
 posterior uncertainty given fixed updated profiles (and fixed `theta_env` for

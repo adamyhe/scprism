@@ -128,6 +128,12 @@ if _TORCH_AVAILABLE:
         _expected_z_stats_torch,
         _merged_z_device_chunks,
     )
+    from .cuda_ext import (
+        cuda_ext_shape_supported,
+        cuda_ext_supported,
+        cuda_gibbs_shared,
+        cuda_gibbs_tumor,
+    )
     from .triton_kernels import (
         triton_batch_size_supported,
         triton_fused_z,
@@ -257,6 +263,7 @@ class TorchGibbsBackend:
         dtype: "torch.dtype | None" = None,
         compile: bool = False,
         use_triton: bool | None = None,
+        use_cuda_ext: bool | None = None,
     ) -> None:
         require_torch("TorchGibbsBackend")
         if device is not None and torch.device(device).type == "mps":
@@ -275,8 +282,36 @@ class TorchGibbsBackend:
             self.dtype = dtype
 
         _compile = compile and hasattr(torch, "compile")
+        self._use_cuda_ext = False
+        if use_cuda_ext is True:
+            ext_reason = None
+            if _compile:
+                ext_reason = "compile=True was also requested"
+            elif not cuda_ext_supported(self.device):
+                ext_reason = (
+                    "it needs nvcc and an NVIDIA CUDA device with compute capability >= 6.0"
+                )
+            elif self.dtype not in (torch.float32, torch.float64):
+                ext_reason = f"it computes in float32 or float64, not {self.dtype}"
+            if ext_reason is None:
+                self._use_cuda_ext = True
+                if use_triton is True:
+                    warnings.warn(
+                        "TorchGibbsBackend received both use_triton=True and use_cuda_ext=True; "
+                        "using the CUDA extension.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+            else:
+                warnings.warn(
+                    f"TorchGibbsBackend(use_cuda_ext=True) falls back to the torch path: "
+                    f"{ext_reason}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
         self._use_triton = False
-        if use_triton is not False:
+        if not self._use_cuda_ext and use_triton is not False:
             reason = None
             if _compile:
                 reason = "compile=True was also requested"
@@ -294,6 +329,20 @@ class TorchGibbsBackend:
                     RuntimeWarning,
                     stacklevel=2,
                 )
+
+        # Auto-enable the optional CUDA extension when Triton is unavailable
+        # (e.g. float64 CUDA, Pascal/older glibc, or Triton not installed),
+        # unless the caller explicitly disabled acceleration (use_triton=False).
+        if (
+            use_cuda_ext is None
+            and use_triton is None
+            and not self._use_triton
+            and not _compile
+            and self.dtype in (torch.float32, torch.float64)
+            and cuda_ext_supported(self.device)
+        ):
+            self._use_cuda_ext = True
+
         if _compile:
             self._joint_fn = torch.compile(_gibbs_joint_batch)
             self._theta_fn = torch.compile(_gibbs_theta_batch)
@@ -314,9 +363,14 @@ class TorchGibbsBackend:
         return self._use_triton
 
     @property
+    def uses_cuda_ext(self) -> bool:
+        """Whether this backend dispatches to the optional CUDA C++ extension."""
+        return self._use_cuda_ext
+
+    @property
     def supports_merged_joint(self) -> bool:
         """Whether ``run_all_joint_merged`` is active on this backend."""
-        return self._use_triton
+        return True
 
     def _to(self, arr: np.ndarray) -> "torch.Tensor":
         return _stage_to_device(self._pinned_cache, arr, self.device, self.dtype)
@@ -357,26 +411,43 @@ class TorchGibbsBackend:
         X_n: np.ndarray,
         phi: np.ndarray,
         options: InferenceOptions,
+        *,
+        compute_elbo: bool = False,
     ) -> SamplerResult:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
         self._seed(control)
         X = self._to(X_n).unsqueeze(0)  # (1, G)
         phi_t = self._to(phi)
-        Z, theta, theta_cv = self._joint_fn(
-            X,
-            phi_t,
-            control.chain_length,
-            control.burn_in,
-            control.thinning,
-            control.alpha,
-            allocation_sampler == "poisson",
-        )
+        if self._use_cuda_ext and cuda_ext_shape_supported(phi.shape[0]):
+            Z, theta, theta_cv, elbo = cuda_gibbs_shared(
+                X,
+                phi_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+                use_poisson=(allocation_sampler == "poisson"),
+                accumulate_z=True,
+                compute_elbo=compute_elbo,
+            )
+            assert Z is not None
+        else:
+            Z, theta, theta_cv, elbo = self._joint_fn(
+                X,
+                phi_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+                allocation_sampler == "poisson",
+                compute_elbo=compute_elbo,
+            )
         return SamplerResult(
             Z=Z.squeeze(0).cpu().numpy().astype(np.float64),
             theta=theta.squeeze(0).cpu().numpy().astype(np.float64),
             theta_cv=theta_cv.squeeze(0).cpu().numpy().astype(np.float64),
-            elbo_constant=0.0,
+            elbo_constant=float(elbo),
         )
 
     @torch.inference_mode()
@@ -392,15 +463,27 @@ class TorchGibbsBackend:
         X = self._to(X_n).unsqueeze(0)  # (1, G)
         phi_t = self._to(phi)
         G, K = phi.shape[1], phi.shape[0]
-        theta, theta_cv = self._theta_fn(
-            X,
-            phi_t,
-            control.chain_length,
-            control.burn_in,
-            control.thinning,
-            control.alpha,
-            allocation_sampler == "poisson",
-        )
+        if self._use_cuda_ext and cuda_ext_shape_supported(K):
+            _, theta, theta_cv, _ = cuda_gibbs_shared(
+                X,
+                phi_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+                use_poisson=(allocation_sampler == "poisson"),
+                accumulate_z=False,
+            )
+        else:
+            theta, theta_cv = self._theta_fn(
+                X,
+                phi_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+                allocation_sampler == "poisson",
+            )
         return SamplerResult(
             Z=np.zeros((G, K), dtype=np.float64),
             theta=theta.squeeze(0).cpu().numpy().astype(np.float64),
@@ -415,20 +498,23 @@ class TorchGibbsBackend:
         options: InferenceOptions,
         theta_fixed: np.ndarray,
         fixed_mask: np.ndarray,
+        *,
+        compute_elbo: bool = False,
     ) -> SamplerResult:
-        Z, theta, theta_cv, _ = self.run_all_joint_conditional(
+        Z, theta, theta_cv, elbo = self.run_all_joint_conditional(
             np.asarray(X_n, dtype=np.float64)[None, :],
             phi,
             options,
             np.asarray(theta_fixed, dtype=np.float64)[None, :],
             fixed_mask,
             n_jobs=1,
+            compute_elbo=compute_elbo,
         )
         return SamplerResult(
             Z=Z[0],
             theta=theta[0],
             theta_cv=theta_cv[0],
-            elbo_constant=0.0,
+            elbo_constant=elbo,
         )
 
     @torch.inference_mode()
@@ -439,6 +525,7 @@ class TorchGibbsBackend:
         options: InferenceOptions,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
@@ -450,8 +537,9 @@ class TorchGibbsBackend:
         # Per-iteration working tensors (probs, Z_n, remaining, p_rem) at
         # compute dtype, plus the fp64 running-sum accumulators (Tier 1 item
         # 4) which are always float64 regardless of compute dtype.
+        use_ext = self._use_cuda_ext and cuda_ext_shape_supported(K)
         bytes_per_sample = 2.0 * K * G * itemsize + 8.0 * K * G
-        if self._use_triton:
+        if self._use_triton or use_ext:
             # Fused path (exact or Poisson): only the fp64 (n, K, G) Z_sum
             # lives on device (copied out in host slices without GPU cast/transpose).
             bytes_per_sample = 8.0 * K * G + 2.0 * G * itemsize
@@ -460,10 +548,26 @@ class TorchGibbsBackend:
         Z_out = np.empty((N, G, K), dtype=np.float64)
         theta_out = np.empty((N, K), dtype=np.float64)
         cv_out = np.empty((N, K), dtype=np.float64)
+        elbo_total = 0.0
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
-            if self._use_triton:
-                Z_ntg, theta_c, cv_c = _gibbs_joint_batch_triton(
+            if use_ext:
+                Z_c, theta_c, cv_c, elbo_c = cuda_gibbs_shared(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    use_poisson=(allocation_sampler == "poisson"),
+                    accumulate_z=True,
+                    compute_elbo=compute_elbo,
+                )
+                assert Z_c is not None
+                Z_out[start:end] = Z_c.cpu().numpy()
+                del Z_c
+            elif self._use_triton:
+                Z_ntg, theta_c, cv_c, elbo_c = _gibbs_joint_batch_triton(
                     X_t,
                     phi_t,
                     control.chain_length,
@@ -472,11 +576,12 @@ class TorchGibbsBackend:
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
                     return_ntg_fp64=True,
+                    compute_elbo=compute_elbo,
                 )
                 _copy_ntg_to_ngk(Z_ntg, Z_out, start)
                 del Z_ntg
             else:
-                Z_c, theta_c, cv_c = self._joint_fn(
+                Z_c, theta_c, cv_c, elbo_c = self._joint_fn(
                     X_t,
                     phi_t,
                     control.chain_length,
@@ -484,12 +589,14 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     allocation_sampler == "poisson",
+                    compute_elbo=compute_elbo,
                 )
                 Z_out[start:end] = Z_c.cpu().numpy()
                 del Z_c
             theta_out[start:end] = theta_c.cpu().numpy()
             cv_out[start:end] = cv_c.cpu().numpy()
-        return Z_out, theta_out, cv_out, 0.0
+            elbo_total += float(elbo_c)
+        return Z_out, theta_out, cv_out, elbo_total
 
     @torch.inference_mode()
     def run_all_joint_merged(
@@ -501,51 +608,92 @@ class TorchGibbsBackend:
         n_types: int,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Joint Gibbs accumulating cell-type ``Z`` ``(N, G, T)`` directly.
 
-        When the fused Triton exact kernel is active, each draw maps straight
-        into ``Z_sum`` of shape ``(N, G, n_types)`` so the 12x larger
-        ``(N, G, K_state)`` block never exists in VRAM or host RAM.
+        Both the fused Triton path and the eager/compiled PyTorch path collapse
+        retained draws on device into ``Z_sum`` of shape ``(chunk, G, n_types)``
+        so the ``K_state / n_types``-larger ``(N, G, K_state)`` block never
+        exists in host RAM (or in VRAM's fp64 accumulator).
         """
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
-        if not self._use_triton:
-            raise RuntimeError(
-                "run_all_joint_merged is only supported on the fused Triton Gibbs path"
-            )
         self._seed(control)
         N = X.shape[0]
-        _, G = phi.shape
+        K, G = phi.shape
         phi_t = self._to(phi)
         s2t_t = torch.as_tensor(state_to_type, dtype=torch.int32, device=self.device)
         itemsize = torch.finfo(self.dtype).bits // 8
-        bytes_per_sample = 8.0 * float(n_types) * G + 2.0 * G * itemsize
+        use_ext = self._use_cuda_ext and cuda_ext_shape_supported(K)
+        if self._use_triton or use_ext:
+            bytes_per_sample = 8.0 * float(n_types) * G + 2.0 * G * itemsize
+        else:
+            bytes_per_sample = (
+                2.0 * K * G * itemsize
+                + 8.0 * float(n_types) * G
+                + float(n_types) * G * itemsize
+            )
         chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
 
         Z_out = np.empty((N, G, n_types), dtype=np.float64)
-        K = phi.shape[0]
         theta_out = np.empty((N, K), dtype=np.float64)
         cv_out = np.empty((N, K), dtype=np.float64)
+        elbo_total = 0.0
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
-            Z_ntg, theta_NK, theta_cv_NK = _gibbs_joint_merged_batch_triton(
-                X_t,
-                phi_t,
-                s2t_t,
-                n_types,
-                control.chain_length,
-                control.burn_in,
-                control.thinning,
-                control.alpha,
-                use_poisson=(allocation_sampler == "poisson"),
-                return_ntg_fp64=True,
-            )
-            _copy_ntg_to_ngk(Z_ntg, Z_out, start)
-            del Z_ntg
+            if use_ext:
+                Z_c, theta_NK, theta_cv_NK, elbo_c = cuda_gibbs_shared(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    use_poisson=(allocation_sampler == "poisson"),
+                    accumulate_z=True,
+                    state_to_type=s2t_t,
+                    n_types=n_types,
+                    compute_elbo=compute_elbo,
+                )
+                assert Z_c is not None
+                Z_out[start:end] = Z_c.cpu().numpy()
+                del Z_c
+            elif self._use_triton:
+                Z_ntg, theta_NK, theta_cv_NK, elbo_c = _gibbs_joint_merged_batch_triton(
+                    X_t,
+                    phi_t,
+                    s2t_t,
+                    n_types,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    use_poisson=(allocation_sampler == "poisson"),
+                    return_ntg_fp64=True,
+                    compute_elbo=compute_elbo,
+                )
+                _copy_ntg_to_ngk(Z_ntg, Z_out, start)
+                del Z_ntg
+            else:
+                Z_c, theta_NK, theta_cv_NK, elbo_c = self._joint_fn(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    allocation_sampler == "poisson",
+                    state_to_type=s2t_t,
+                    n_types=n_types,
+                    compute_elbo=compute_elbo,
+                )
+                Z_out[start:end] = Z_c.cpu().numpy()
+                del Z_c
             theta_out[start:end] = theta_NK.cpu().numpy()
             cv_out[start:end] = theta_cv_NK.cpu().numpy()
-        return Z_out, theta_out, cv_out, 0.0
+            elbo_total += float(elbo_c)
+        return Z_out, theta_out, cv_out, elbo_total
 
     @torch.inference_mode()
     def run_all_theta_only(
@@ -565,8 +713,9 @@ class TorchGibbsBackend:
         itemsize = torch.finfo(self.dtype).bits // 8
         # Theta-only keeps no (N, G, K) fp64 Z_sum accumulator; only probs
         # (plus one transient in non-Triton Poisson mode) is (K, G) per sample.
+        use_ext = self._use_cuda_ext and cuda_ext_shape_supported(K)
         bytes_per_sample = 2.0 * K * G * itemsize
-        if self._use_triton:
+        if self._use_triton or use_ext:
             # Fused theta-only path (exact or Poisson) keeps nothing (N, G, K)-shaped:
             # X plus its float32 copy is the per-sample footprint.
             bytes_per_sample = 2.0 * G * itemsize
@@ -574,15 +723,27 @@ class TorchGibbsBackend:
 
         def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
             X_t = self._to(dense_rows(X, start, end))
-            theta_NK, theta_cv_NK = self._theta_fn(
-                X_t,
-                phi_t,
-                control.chain_length,
-                control.burn_in,
-                control.thinning,
-                control.alpha,
-                allocation_sampler == "poisson",
-            )
+            if use_ext:
+                _, theta_NK, theta_cv_NK, _ = cuda_gibbs_shared(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    use_poisson=(allocation_sampler == "poisson"),
+                    accumulate_z=False,
+                )
+            else:
+                theta_NK, theta_cv_NK = self._theta_fn(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    allocation_sampler == "poisson",
+                )
             return (
                 theta_NK.cpu().numpy().astype(np.float64),
                 theta_cv_NK.cpu().numpy().astype(np.float64),
@@ -636,7 +797,8 @@ class TorchGibbsBackend:
         env_has_mass = psi_env_t.amax(dim=0) > 0  # (G,)
         env_all_pos = bool(env_has_mass.all())
         itemsize = torch.finfo(self.dtype).bits // 8
-        use_fused_tumor = self._use_triton
+        use_ext_tumor = self._use_cuda_ext and cuda_ext_shape_supported(K)
+        use_fused_tumor = self._use_triton or use_ext_tumor
         # Fused tumor path reads psi_mal (n, G) + shared psi_env (K_env, G)
         # directly without materializing (n, K, G) phi_t.
         bytes_per_sample = (
@@ -656,7 +818,18 @@ class TorchGibbsBackend:
             if not env_all_pos:
                 nonzero = (psi_mal_t > 0) | env_has_mass  # (n, G)
                 X_t = torch.where(nonzero, X_t, 0.0)
-            if use_fused_tumor:
+            if use_ext_tumor:
+                theta_NK, theta_cv_NK = cuda_gibbs_tumor(
+                    X_t,
+                    psi_mal_t,
+                    psi_env_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    use_poisson=(allocation_sampler == "poisson"),
+                )
+            elif self._use_triton:
                 theta_NK, theta_cv_NK = _gibbs_theta_tumor_batch_triton(
                     X_t,
                     psi_mal_t,
@@ -702,6 +875,7 @@ class TorchGibbsBackend:
         fixed_mask: np.ndarray,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
@@ -710,23 +884,41 @@ class TorchGibbsBackend:
         phi_t = self._to(phi)
         theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
         fixed_mask_t = torch.as_tensor(fixed_mask, dtype=torch.bool, device=self.device)
-        Z_NGK, theta_NK, theta_cv_NK = _gibbs_joint_conditional_batch(
-            X_t,
-            phi_t,
-            theta_fixed_t,
-            fixed_mask_t,
-            control.chain_length,
-            control.burn_in,
-            control.thinning,
-            control.alpha,
-            allocation_sampler == "poisson",
-            use_triton=self._use_triton,
-        )
+        if self._use_cuda_ext and cuda_ext_shape_supported(phi.shape[0]):
+            _conditional_free_setup(X_t, phi_t, theta_fixed_t, fixed_mask_t)
+            Z_NGK, theta_NK, theta_cv_NK, elbo = cuda_gibbs_shared(
+                X_t,
+                phi_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+                use_poisson=(allocation_sampler == "poisson"),
+                accumulate_z=True,
+                theta_fixed=theta_fixed_t,
+                fixed_mask=fixed_mask_t,
+                compute_elbo=compute_elbo,
+            )
+            assert Z_NGK is not None
+        else:
+            Z_NGK, theta_NK, theta_cv_NK, elbo = _gibbs_joint_conditional_batch(
+                X_t,
+                phi_t,
+                theta_fixed_t,
+                fixed_mask_t,
+                control.chain_length,
+                control.burn_in,
+                control.thinning,
+                control.alpha,
+                allocation_sampler == "poisson",
+                use_triton=self._use_triton,
+                compute_elbo=compute_elbo,
+            )
         return (
             Z_NGK.cpu().numpy().astype(np.float64),
             theta_NK.cpu().numpy().astype(np.float64),
             theta_cv_NK.cpu().numpy().astype(np.float64),
-            0.0,
+            float(elbo),
         )
 
     @torch.inference_mode()
@@ -739,6 +931,7 @@ class TorchGibbsBackend:
         fixed_mask: np.ndarray,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Embedding E-step returning ``Z_gt`` ``(G, K)`` directly on device.
 
@@ -752,15 +945,35 @@ class TorchGibbsBackend:
         phi_t = self._to(phi)
         fixed_mask_t = torch.as_tensor(fixed_mask, dtype=torch.bool, device=self.device)
         itemsize = torch.finfo(self.dtype).bits // 8
+        use_ext = self._use_cuda_ext and cuda_ext_shape_supported(K)
         bytes_per_sample = (
-            2.0 * G * itemsize if self._use_triton else (2.0 * K * G * itemsize + 8.0 * K * G)
+            2.0 * G * itemsize
+            if (self._use_triton or use_ext)
+            else (2.0 * K * G * itemsize + 8.0 * K * G)
         )
         chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
         if chunk_size >= N:
             X_t = self._to_cached(X, "X")
             theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
-            if self._use_triton:
-                Z_gt, theta_NK, theta_cv_NK = _gibbs_joint_conditional_stats_batch_triton(
+            if use_ext:
+                _conditional_free_setup(X_t, phi_t, theta_fixed_t, fixed_mask_t)
+                Z_gt, theta_NK, theta_cv_NK, elbo = cuda_gibbs_shared(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    use_poisson=(allocation_sampler == "poisson"),
+                    accumulate_z=True,
+                    z_gt_only=True,
+                    theta_fixed=theta_fixed_t,
+                    fixed_mask=fixed_mask_t,
+                    compute_elbo=compute_elbo,
+                )
+                assert Z_gt is not None
+            elif self._use_triton:
+                Z_gt, theta_NK, theta_cv_NK, elbo = _gibbs_joint_conditional_stats_batch_triton(
                     X_t,
                     phi_t,
                     theta_fixed_t,
@@ -770,9 +983,10 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
+                    compute_elbo=compute_elbo,
                 )
             else:
-                Z_NGK, theta_NK, theta_cv_NK = _gibbs_joint_conditional_batch(
+                Z_NGK, theta_NK, theta_cv_NK, elbo = _gibbs_joint_conditional_batch(
                     X_t,
                     phi_t,
                     theta_fixed_t,
@@ -783,23 +997,42 @@ class TorchGibbsBackend:
                     control.alpha,
                     allocation_sampler == "poisson",
                     use_triton=False,
+                    compute_elbo=compute_elbo,
                 )
                 Z_gt = Z_NGK.sum(dim=0, dtype=torch.float64)
             return (
                 Z_gt.cpu().numpy().astype(np.float64),
                 theta_NK.cpu().numpy().astype(np.float64),
                 theta_cv_NK.cpu().numpy().astype(np.float64),
-                0.0,
+                float(elbo),
             )
 
         Z_gt_out = np.zeros((G, K), dtype=np.float64)
         theta_out = np.empty((N, K), dtype=np.float64)
         cv_out = np.empty((N, K), dtype=np.float64)
+        elbo_total = 0.0
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
             theta_fixed_t = self._to(theta_fixed[start:end])
-            if self._use_triton:
-                Z_gt_c, theta_c, cv_c = _gibbs_joint_conditional_stats_batch_triton(
+            if use_ext:
+                _conditional_free_setup(X_t, phi_t, theta_fixed_t, fixed_mask_t)
+                Z_gt_c, theta_c, cv_c, elbo_c = cuda_gibbs_shared(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    use_poisson=(allocation_sampler == "poisson"),
+                    accumulate_z=True,
+                    z_gt_only=True,
+                    theta_fixed=theta_fixed_t,
+                    fixed_mask=fixed_mask_t,
+                    compute_elbo=compute_elbo,
+                )
+                assert Z_gt_c is not None
+            elif self._use_triton:
+                Z_gt_c, theta_c, cv_c, elbo_c = _gibbs_joint_conditional_stats_batch_triton(
                     X_t,
                     phi_t,
                     theta_fixed_t,
@@ -809,9 +1042,10 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
+                    compute_elbo=compute_elbo,
                 )
             else:
-                Z_NGK, theta_c, cv_c = _gibbs_joint_conditional_batch(
+                Z_NGK, theta_c, cv_c, elbo_c = _gibbs_joint_conditional_batch(
                     X_t,
                     phi_t,
                     theta_fixed_t,
@@ -822,13 +1056,15 @@ class TorchGibbsBackend:
                     control.alpha,
                     allocation_sampler == "poisson",
                     use_triton=False,
+                    compute_elbo=compute_elbo,
                 )
                 Z_gt_c = Z_NGK.sum(dim=0, dtype=torch.float64)
                 del Z_NGK
             Z_gt_out += Z_gt_c.cpu().numpy().astype(np.float64)
             theta_out[start:end] = theta_c.cpu().numpy()
             cv_out[start:end] = cv_c.cpu().numpy()
-        return Z_gt_out, theta_out, cv_out, 0.0
+            elbo_total += float(elbo_c)
+        return Z_gt_out, theta_out, cv_out, elbo_total
 
 
 
@@ -853,8 +1089,9 @@ class TorchInstaPrismBackend:
     compile:
         Wrap core functions with ``torch.compile`` for op fusion (default False).
     use_triton:
-        Use hand-tuned Triton batched matvec kernels for large per-sample
-        tumor-mode batches on Volta+ CUDA GPUs (default True).
+        Use hand-tuned Triton batched matvec and persistent fixed-point
+        kernels on Volta+ CUDA GPUs (default ``None`` / ``True`` to auto-enable
+        when supported; ``False`` disables Triton).
     tol:
         Convergence tolerance on max absolute change in theta per iteration.
         ``0.0`` (default, matching R InstaPrism's fixed iteration count) runs
@@ -870,9 +1107,10 @@ class TorchInstaPrismBackend:
         device: str | None = None,
         dtype: "torch.dtype | None" = None,
         compile: bool = False,
-        use_triton: bool = True,
+        use_triton: bool | None = None,
         tol: float = 0.0,
         check_every: int | None = None,
+        use_cuda_ext: bool | None = None,
     ) -> None:
         require_torch("TorchInstaPrismBackend")
         self.device = torch.device(
@@ -886,7 +1124,44 @@ class TorchInstaPrismBackend:
         self.tol = tol
 
         _compile = compile and hasattr(torch, "compile")
-        self._use_triton = use_triton and not _compile and triton_kernels_supported(self.device)
+        self._use_cuda_ext = False
+        if use_cuda_ext is True:
+            ext_reason = None
+            if _compile:
+                ext_reason = "compile=True was also requested"
+            elif not cuda_ext_supported(self.device):
+                ext_reason = (
+                    "it needs nvcc and an NVIDIA CUDA device with compute capability >= 6.0"
+                )
+            elif self.dtype not in (torch.float32, torch.float64):
+                ext_reason = f"it computes in float32 or float64, not {self.dtype}"
+            if ext_reason is None:
+                self._use_cuda_ext = True
+            else:
+                warnings.warn(
+                    f"TorchInstaPrismBackend(use_cuda_ext=True) falls back to the torch path: "
+                    f"{ext_reason}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
+        use_triton_enabled = True if use_triton is None else bool(use_triton)
+        self._use_triton = (
+            not self._use_cuda_ext
+            and use_triton_enabled
+            and not _compile
+            and triton_kernels_supported(self.device)
+        )
+        if (
+            use_cuda_ext is None
+            and use_triton_enabled
+            and not _compile
+            and self.dtype in (torch.float32, torch.float64)
+            and cuda_ext_supported(self.device)
+            and (not self._use_triton or self.dtype == torch.float64)
+        ):
+            self._use_cuda_ext = True
+
         self.check_every = (
             _default_check_every(self.device) if check_every is None else int(check_every)
         )
@@ -899,12 +1174,14 @@ class TorchInstaPrismBackend:
             check_every=self.check_every,
             step_fn=step_fn,
             z_fn=z_fn,
+            use_cuda_ext=self._use_cuda_ext,
         )
         self._theta_tumor_fn = functools.partial(
             _instaprism_theta_tumor_torch,
             check_every=self.check_every,
             step_fn=tumor_step_fn,
             use_triton=self._use_triton,
+            use_cuda_ext=self._use_cuda_ext,
         )
         self._joint_fn = functools.partial(
             _instaprism_joint_torch,
@@ -912,6 +1189,7 @@ class TorchInstaPrismBackend:
             check_every=self.check_every,
             step_fn=step_fn,
             z_fn=z_fn,
+            use_cuda_ext=self._use_cuda_ext,
         )
         self._conditional_fn = functools.partial(
             _instaprism_joint_conditional_torch, check_every=self.check_every
@@ -925,6 +1203,11 @@ class TorchInstaPrismBackend:
     def uses_triton(self) -> bool:
         """Whether this backend dispatches to its Triton kernels."""
         return self._use_triton
+
+    @property
+    def uses_cuda_ext(self) -> bool:
+        """Whether this backend dispatches to the optional CUDA C++ extension."""
+        return self._use_cuda_ext
 
     def _to(self, arr: np.ndarray) -> "torch.Tensor":
         return _stage_to_device(self._pinned_cache, arr, self.device, self.dtype)
@@ -1165,6 +1448,8 @@ class TorchInstaPrismBackend:
             control.max_iter,
             control.tol,
             control.alpha,
+            use_triton=self._use_triton,
+            use_cuda_ext=self._use_cuda_ext,
         )
         return (
             Z_NGK.cpu().numpy().astype(np.float64),
@@ -1204,6 +1489,8 @@ class TorchInstaPrismBackend:
                 control.tol,
                 control.alpha,
                 z_gt_only=True,
+                use_triton=self._use_triton,
+                use_cuda_ext=self._use_cuda_ext,
             )
             return (
                 Z_gt.cpu().numpy().astype(np.float64),
@@ -1228,6 +1515,8 @@ class TorchInstaPrismBackend:
                 control.tol,
                 control.alpha,
                 z_gt_only=True,
+                use_triton=self._use_triton,
+                use_cuda_ext=self._use_cuda_ext,
             )
             Z_gt_out += Z_gt_c.cpu().numpy().astype(np.float64)
             theta_out[start:end] = theta_c.cpu().numpy()

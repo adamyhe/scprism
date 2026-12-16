@@ -403,7 +403,8 @@ def _gibbs_exact_sample_nb(
     seed_u64: np.uint64,
     theta_out_n: np.ndarray,  # (K,)
     theta_cv_out_n: np.ndarray,  # (K,)
-) -> None:
+    compute_elbo: bool,
+) -> float:
     """Run one exact-multinomial Gibbs chain (joint, merged, theta-only, tumor, or conditional)."""
     G = X_n.shape[0]
     K = (phi_kg.shape[0] + 1) if tumor_mode else phi_kg.shape[0]
@@ -487,9 +488,12 @@ def _gibbs_exact_sample_nb(
     slow_v0 = np.empty(B, dtype=np.float64)
     slow_ok = np.empty(B, dtype=np.uint8)
 
+    elbo_acc = 0.0
     for it in range(max_iter):
         retain = it >= burn_in and ((it - burn_in) % thinning == 0)
         write_z = store_z and retain
+        track_elbo = compute_elbo and retain
+        elbo_lfact = 0.0
         for k in range(K):
             Z_nk[k] = 0.0
 
@@ -551,6 +555,8 @@ def _gibbs_exact_sample_nb(
                             n_rem[b] = 0
                             if write_z:
                                 Z_acc[col, g0 + b] += fk * inv_ret
+                            if track_elbo and nr > 1:
+                                elbo_lfact += math.lgamma(fk + 1.0)
                     Z_nk[k] += zk_sum
                     break
 
@@ -617,6 +623,8 @@ def _gibbs_exact_sample_nb(
                     zk_sum += fk
                     if write_z:
                         Z_acc[col, g0 + b] += fk * inv_ret
+                    if track_elbo and nr > 1:
+                        elbo_lfact += math.lgamma(fk + 1.0)
 
                 # 1) Tiny survivors (n * pp < 1 and v <= n * pp)
                 while mt != np.uint64(0):
@@ -655,6 +663,8 @@ def _gibbs_exact_sample_nb(
                         zk_sum += fk
                         if write_z:
                             Z_acc[col, g0 + b] += fk * inv_ret
+                        if track_elbo and zk > 1:
+                            elbo_lfact += math.lgamma(fk + 1.0)
 
                 # 2) Medium (1 <= n * pp < 10): SIMD p0 + BINV
                 n_med = 0
@@ -699,6 +709,8 @@ def _gibbs_exact_sample_nb(
                             zk_sum += fk
                             if write_z:
                                 Z_acc[col, g0 + b] += fk * inv_ret
+                            if track_elbo and zk > 1:
+                                elbo_lfact += math.lgamma(fk + 1.0)
 
                 # 3) Large (n * pp >= 10): SIMD BTRS fast + SIMD attempt-1 slow + scalar retry
                 n_big = 0
@@ -746,6 +758,8 @@ def _gibbs_exact_sample_nb(
                                 zk_sum += fk
                                 if write_z:
                                     Z_acc[col, g0 + b] += fk * inv_ret
+                                if track_elbo and zk > 1:
+                                    elbo_lfact += math.lgamma(fk + 1.0)
                         else:
                             slow_idx[n_slow] = i
                             n_slow += 1
@@ -798,6 +812,8 @@ def _gibbs_exact_sample_nb(
                                 zk_sum += fk
                                 if write_z:
                                     Z_acc[col, g0 + b] += fk * inv_ret
+                                if track_elbo and zk > 1:
+                                    elbo_lfact += math.lgamma(fk + 1.0)
 
                 Z_nk[k] += zk_sum
 
@@ -844,6 +860,24 @@ def _gibbs_exact_sample_nb(
                 tk = theta[k]
                 theta_sum[k] += tk
                 theta2_sum[k] += tk * tk
+            if track_elbo:
+                if conditional:
+                    z_logtheta = 0.0
+                    dir_alpha = 0.0
+                    for k in range(K):
+                        tk = theta[k]
+                        if tk > 0.0:
+                            ltk = math.log(tk)
+                            z_logtheta += Z_nk[k] * ltk
+                            dir_alpha += (alpha - 1.0) * ltk
+                    elbo_acc += -elbo_lfact + z_logtheta + dir_alpha
+                else:
+                    lfact_znk = 0.0
+                    for k in range(K):
+                        znk = Z_nk[k]
+                        if znk > 1.0:
+                            lfact_znk += math.lgamma(znk + 1.0)
+                    elbo_acc += lfact_znk - elbo_lfact
 
     for k in range(K):
         tm = theta_sum[k] * inv_ret
@@ -853,6 +887,7 @@ def _gibbs_exact_sample_nb(
         else:
             var = theta2_sum[k] * inv_ret - tm * tm
             theta_cv_out_n[k] = math.sqrt(var) / tm if (var > 0.0 and tm > 0.0) else 0.0
+    return elbo_acc * inv_ret if compute_elbo else 0.0
 
 
 @numba.njit(cache=True, error_model="numpy")
@@ -1242,6 +1277,8 @@ def _run_batch_per_sample_z_serial_nb(
     Z_out: np.ndarray,  # (N, G, M_out)
     theta_out: np.ndarray,  # (N, K)
     theta_cv_out: np.ndarray,  # (N, K)
+    compute_elbo: bool,
+    elbo_out: np.ndarray,  # (N,)
 ) -> None:
     N = X_f64.shape[0] if use_poisson else X_i64.shape[0]
     G = phi_kg.shape[1]
@@ -1273,8 +1310,9 @@ def _run_batch_per_sample_z_serial_nb(
                 theta_out[n],
                 theta_cv_out[n],
             )
+            elbo_out[n] = 0.0
         else:
-            _gibbs_exact_sample_nb(
+            elbo_out[n] = _gibbs_exact_sample_nb(
                 X_i64[n],
                 phi_kg,
                 empty_1d,
@@ -1294,6 +1332,7 @@ def _run_batch_per_sample_z_serial_nb(
                 s_u64,
                 theta_out[n],
                 theta_cv_out[n],
+                compute_elbo,
             )
         for c in range(M_out):
             for g in range(G):
@@ -1323,6 +1362,8 @@ def _run_batch_per_sample_z_parallel_nb(
     Z_out: np.ndarray,
     theta_out: np.ndarray,
     theta_cv_out: np.ndarray,
+    compute_elbo: bool,
+    elbo_out: np.ndarray,
 ) -> None:
     N = X_f64.shape[0] if use_poisson else X_i64.shape[0]
     G = phi_kg.shape[1]
@@ -1356,8 +1397,9 @@ def _run_batch_per_sample_z_parallel_nb(
                     theta_out[n],
                     theta_cv_out[n],
                 )
+                elbo_out[n] = 0.0
             else:
-                _gibbs_exact_sample_nb(
+                elbo_out[n] = _gibbs_exact_sample_nb(
                     X_i64[n],
                     phi_kg,
                     empty_1d,
@@ -1377,6 +1419,7 @@ def _run_batch_per_sample_z_parallel_nb(
                     s_u64,
                     theta_out[n],
                     theta_cv_out[n],
+                    compute_elbo,
                 )
             for c in range(M_out):
                 for g in range(G):
@@ -1403,6 +1446,8 @@ def _run_batch_conditional_stats_serial_nb(
     Z_gt_out: np.ndarray,  # (G, K)
     theta_out: np.ndarray,
     theta_cv_out: np.ndarray,
+    compute_elbo: bool,
+    elbo_out: np.ndarray,
 ) -> None:
     N = X_f64.shape[0] if use_poisson else X_i64.shape[0]
     K, G = phi_kg.shape
@@ -1432,8 +1477,9 @@ def _run_batch_conditional_stats_serial_nb(
                 theta_out[n],
                 theta_cv_out[n],
             )
+            elbo_out[n] = 0.0
         else:
-            _gibbs_exact_sample_nb(
+            elbo_out[n] = _gibbs_exact_sample_nb(
                 X_i64[n],
                 phi_kg,
                 empty_1d,
@@ -1453,6 +1499,7 @@ def _run_batch_conditional_stats_serial_nb(
                 s_u64,
                 theta_out[n],
                 theta_cv_out[n],
+                compute_elbo,
             )
     for k in range(K):
         for g in range(G):
@@ -1480,6 +1527,8 @@ def _run_batch_conditional_stats_parallel_nb(
     Z_gt_out: np.ndarray,  # (G, K)
     theta_out: np.ndarray,
     theta_cv_out: np.ndarray,
+    compute_elbo: bool,
+    elbo_out: np.ndarray,
 ) -> None:
     N = X_f64.shape[0] if use_poisson else X_i64.shape[0]
     K, G = phi_kg.shape
@@ -1512,8 +1561,9 @@ def _run_batch_conditional_stats_parallel_nb(
                     theta_out[n],
                     theta_cv_out[n],
                 )
+                elbo_out[n] = 0.0
             else:
-                _gibbs_exact_sample_nb(
+                elbo_out[n] = _gibbs_exact_sample_nb(
                     X_i64[n],
                     phi_kg,
                     empty_1d,
@@ -1533,6 +1583,7 @@ def _run_batch_conditional_stats_parallel_nb(
                     s_u64,
                     theta_out[n],
                     theta_cv_out[n],
+                    compute_elbo,
                 )
     Z_gt_out[:, :] = 0.0
     for wid in range(W):
@@ -1611,6 +1662,7 @@ def _run_batch_theta_only_serial_nb(
                 s_u64,
                 theta_out[n],
                 theta_cv_out[n],
+                False,
             )
 
 
@@ -1687,6 +1739,7 @@ def _run_batch_theta_only_parallel_nb(
                     s_u64,
                     theta_out[n],
                     theta_cv_out[n],
+                    False,
                 )
 
 
@@ -1744,8 +1797,9 @@ def run_joint_numba(
     seed: int | None,
     n_jobs: int = 1,
     sample_offset: int = 0,
+    compute_elbo: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Run joint Gibbs returning ``(Z_NGK, theta_NK, theta_cv_NK, 0.0)``."""
+    """Run joint Gibbs returning ``(Z_NGK, theta_NK, theta_cv_NK, elbo)``."""
     phi_kg = np.ascontiguousarray(phi, dtype=np.float64)
     K, G = phi_kg.shape
     N = X.shape[0]
@@ -1762,9 +1816,11 @@ def run_joint_numba(
     Z_out = np.empty((N, G, K), dtype=np.float64)
     theta_out = np.empty((N, K), dtype=np.float64)
     theta_cv_out = np.empty((N, K), dtype=np.float64)
+    elbo_out = np.zeros(N, dtype=np.float64)
     empty_2d = np.empty((0, 0), dtype=np.float64)
     empty_bool = np.empty(0, dtype=np.bool_)
     base_seed = _normalize_seed(seed)
+    track_elbo = bool(compute_elbo and not use_poisson)
 
     is_par, workers = _use_parallel(n_jobs, N)
     if is_par:
@@ -1790,6 +1846,8 @@ def run_joint_numba(
             Z_out,
             theta_out,
             theta_cv_out,
+            track_elbo,
+            elbo_out,
         )
     else:
         _run_batch_per_sample_z_serial_nb(
@@ -1813,8 +1871,10 @@ def run_joint_numba(
             Z_out,
             theta_out,
             theta_cv_out,
+            track_elbo,
+            elbo_out,
         )
-    return Z_out, theta_out, theta_cv_out, 0.0
+    return Z_out, theta_out, theta_cv_out, float(elbo_out.sum()) if track_elbo else 0.0
 
 
 def run_joint_merged_numba(
@@ -1831,6 +1891,7 @@ def run_joint_merged_numba(
     seed: int | None,
     n_jobs: int = 1,
     sample_offset: int = 0,
+    compute_elbo: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """Run joint Gibbs accumulating cell-type ``Z_merged`` ``(N, G, n_types)`` directly."""
     phi_kg = np.ascontiguousarray(phi, dtype=np.float64)
@@ -1849,9 +1910,11 @@ def run_joint_merged_numba(
     Z_out = np.empty((N, G, n_types), dtype=np.float64)
     theta_out = np.empty((N, K), dtype=np.float64)
     theta_cv_out = np.empty((N, K), dtype=np.float64)
+    elbo_out = np.zeros(N, dtype=np.float64)
     empty_2d = np.empty((0, 0), dtype=np.float64)
     empty_bool = np.empty(0, dtype=np.bool_)
     base_seed = _normalize_seed(seed)
+    track_elbo = bool(compute_elbo and not use_poisson)
 
     is_par, workers = _use_parallel(n_jobs, N)
     if is_par:
@@ -1877,6 +1940,8 @@ def run_joint_merged_numba(
             Z_out,
             theta_out,
             theta_cv_out,
+            track_elbo,
+            elbo_out,
         )
     else:
         _run_batch_per_sample_z_serial_nb(
@@ -1900,8 +1965,10 @@ def run_joint_merged_numba(
             Z_out,
             theta_out,
             theta_cv_out,
+            track_elbo,
+            elbo_out,
         )
-    return Z_out, theta_out, theta_cv_out, 0.0
+    return Z_out, theta_out, theta_cv_out, float(elbo_out.sum()) if track_elbo else 0.0
 
 
 def run_theta_only_numba(
@@ -2100,8 +2167,9 @@ def run_joint_conditional_numba(
     seed: int | None,
     n_jobs: int = 1,
     sample_offset: int = 0,
+    compute_elbo: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Run conditional Gibbs returning ``(Z_NGK, theta_NK, theta_cv_NK, 0.0)``."""
+    """Run conditional Gibbs returning ``(Z_NGK, theta_NK, theta_cv_NK, elbo)``."""
     phi_kg, tf, fm = _validate_conditional_batch(X, phi, theta_fixed, fixed_mask)
     K, G = phi_kg.shape
     N = X.shape[0]
@@ -2118,7 +2186,9 @@ def run_joint_conditional_numba(
     Z_out = np.empty((N, G, K), dtype=np.float64)
     theta_out = np.empty((N, K), dtype=np.float64)
     theta_cv_out = np.empty((N, K), dtype=np.float64)
+    elbo_out = np.zeros(N, dtype=np.float64)
     base_seed = _normalize_seed(seed)
+    track_elbo = bool(compute_elbo and not use_poisson)
 
     is_par, workers = _use_parallel(n_jobs, N)
     if is_par:
@@ -2144,6 +2214,8 @@ def run_joint_conditional_numba(
             Z_out,
             theta_out,
             theta_cv_out,
+            track_elbo,
+            elbo_out,
         )
     else:
         _run_batch_per_sample_z_serial_nb(
@@ -2167,8 +2239,10 @@ def run_joint_conditional_numba(
             Z_out,
             theta_out,
             theta_cv_out,
+            track_elbo,
+            elbo_out,
         )
-    return Z_out, theta_out, theta_cv_out, 0.0
+    return Z_out, theta_out, theta_cv_out, float(elbo_out.sum()) if track_elbo else 0.0
 
 
 def run_joint_conditional_stats_numba(
@@ -2185,8 +2259,9 @@ def run_joint_conditional_stats_numba(
     seed: int | None,
     n_jobs: int = 1,
     sample_offset: int = 0,
+    compute_elbo: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Run conditional Gibbs returning ``(Z_gt (G, K), theta_NK, theta_cv_NK, 0.0)``."""
+    """Run conditional Gibbs returning ``(Z_gt (G, K), theta_NK, theta_cv_NK, elbo)``."""
     phi_kg, tf, fm = _validate_conditional_batch(X, phi, theta_fixed, fixed_mask)
     K, G = phi_kg.shape
     N = X.shape[0]
@@ -2203,7 +2278,9 @@ def run_joint_conditional_stats_numba(
     Z_gt_out = np.zeros((G, K), dtype=np.float64)
     theta_out = np.empty((N, K), dtype=np.float64)
     theta_cv_out = np.empty((N, K), dtype=np.float64)
+    elbo_out = np.zeros(N, dtype=np.float64)
     base_seed = _normalize_seed(seed)
+    track_elbo = bool(compute_elbo and not use_poisson)
 
     is_par, workers = _use_parallel(n_jobs, N)
     if is_par:
@@ -2227,6 +2304,8 @@ def run_joint_conditional_stats_numba(
             Z_gt_out,
             theta_out,
             theta_cv_out,
+            track_elbo,
+            elbo_out,
         )
     else:
         _run_batch_conditional_stats_serial_nb(
@@ -2248,5 +2327,7 @@ def run_joint_conditional_stats_numba(
             Z_gt_out,
             theta_out,
             theta_cv_out,
+            track_elbo,
+            elbo_out,
         )
-    return Z_gt_out, theta_out, theta_cv_out, 0.0
+    return Z_gt_out, theta_out, theta_cv_out, float(elbo_out.sum()) if track_elbo else 0.0

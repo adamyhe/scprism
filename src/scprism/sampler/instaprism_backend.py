@@ -25,6 +25,13 @@ import numpy as np
 from numba import prange
 
 from .._threading import set_numba_threads
+from ._allocation import (
+    _expected_z_batch_csr_nb,
+    _expected_z_batch_csr_serial_nb,
+    _expected_z_gt_csr_nb,
+    _expected_z_gt_csr_serial_nb,
+    _parallel_is_safe,
+)
 from ._batched_fixed_point import batched_fixed_point, expected_z_batch_nb, expected_z_gt_blas
 from .conditional import _validate_conditional_inputs
 from .protocol import (
@@ -33,6 +40,7 @@ from .protocol import (
     SamplerBackend,
     SamplerResult,
     as_sorted_csr,
+    dense_rows,
     ensure_dense,
     normalize_deterministic_options,
     run_over_dense_chunks,
@@ -308,6 +316,195 @@ def _instaprism_batch_theta_tumor_nb(
     return theta_NK, theta_cv_NK
 
 
+@numba.njit(parallel=True, cache=True)
+def _instaprism_batch_theta_tumor_csr_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    psi_mal: np.ndarray,
+    psi_env_gk: np.ndarray,
+    env_max_g: np.ndarray,
+    env_min_positive: float,
+    max_iter: int,
+    tol: float,
+    alpha: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """CSR counterpart of ``_instaprism_batch_theta_tumor_nb`` (zero-densification)."""
+    N = indptr.shape[0] - 1
+    G = psi_mal.shape[1]
+    K_env = psi_env_gk.shape[1]
+    K = K_env + 1
+    theta_NK = np.empty((N, K))
+    theta_cv_NK = np.empty((N, K))
+    for n in prange(N):
+        offset = env_min_positive
+        for g in range(G):
+            v = psi_mal[n, g]
+            if v > 0.0 and v < offset:
+                offset = v
+        if not np.isfinite(offset):
+            offset = 1e-300
+        lo = indptr[n]
+        hi = indptr[n + 1]
+        cnt = 0
+        for p in range(lo, hi):
+            if data[p] > 0.0:
+                g = indices[p]
+                if psi_mal[n, g] > 0.0 or env_max_g[g] > 0.0:
+                    cnt += 1
+        phi_gk = np.empty((cnt, K))
+        X_nz = np.empty(cnt)
+        pos = 0
+        for p in range(lo, hi):
+            xg = data[p]
+            if xg > 0.0:
+                g = indices[p]
+                mal_g = psi_mal[n, g]
+                if mal_g > 0.0 or env_max_g[g] > 0.0:
+                    X_nz[pos] = xg
+                    phi_gk[pos, 0] = mal_g + offset
+                    for j in range(K_env):
+                        phi_gk[pos, j + 1] = psi_env_gk[g, j] + offset
+                    pos += 1
+        theta_NK[n, :] = _instaprism_theta_nb(X_nz, phi_gk, max_iter, tol, alpha)
+        theta_cv_NK[n, :] = np.nan
+    return theta_NK, theta_cv_NK
+
+
+@numba.njit(cache=True)
+def _instaprism_conditional_csr_sample_nb(
+    indices: np.ndarray,
+    data: np.ndarray,
+    lo: int,
+    hi: int,
+    phi_gk: np.ndarray,
+    theta_fixed_n: np.ndarray,
+    fixed_mask: np.ndarray,
+    free_idx: np.ndarray,
+    tau_n: float,
+    max_iter: int,
+    tol: float,
+    theta_out_n: np.ndarray,
+) -> None:
+    """Single-sample conditional fixed point over one CSR row."""
+    K = phi_gk.shape[1]
+    K_free = free_idx.shape[0]
+    eta = np.empty(K_free)
+    for k in range(K):
+        theta_out_n[k] = theta_fixed_n[k] if fixed_mask[k] else 0.0
+    init_f = tau_n / float(K_free)
+    for j in range(K_free):
+        theta_out_n[free_idx[j]] = init_f
+
+    for _ in range(max_iter):
+        for j in range(K_free):
+            eta[j] = 0.0
+        for p in range(lo, hi):
+            x_g = data[p]
+            if x_g == 0.0:
+                continue
+            g = indices[p]
+            denom = 0.0
+            for k in range(K):
+                denom += phi_gk[g, k] * theta_out_n[k]
+            if denom <= 0.0:
+                continue
+            scale = x_g / denom
+            for j in range(K_free):
+                eta[j] += scale * phi_gk[g, free_idx[j]]
+
+        e_sum = 0.0
+        for j in range(K_free):
+            ev = eta[j] * theta_out_n[free_idx[j]]
+            eta[j] = ev
+            e_sum += ev
+        if e_sum <= 0.0:
+            e_sum = 1e-300
+        max_delta = 0.0
+        if tau_n > 0.0:
+            factor = tau_n / e_sum
+            for j in range(K_free):
+                fk = free_idx[j]
+                new_v = eta[j] * factor
+                d = abs(new_v - theta_out_n[fk])
+                if d > max_delta:
+                    max_delta = d
+                theta_out_n[fk] = new_v
+        else:
+            for j in range(K_free):
+                theta_out_n[free_idx[j]] = 0.0
+        if tol > 0.0 and max_delta < tol:
+            break
+
+
+@numba.njit(cache=True)
+def _instaprism_batch_conditional_csr_serial_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_fixed: np.ndarray,
+    fixed_mask: np.ndarray,
+    free_idx: np.ndarray,
+    tau: np.ndarray,
+    max_iter: int,
+    tol: float,
+) -> np.ndarray:
+    N = indptr.shape[0] - 1
+    K = phi_gk.shape[1]
+    theta_NK = np.empty((N, K))
+    for n in range(N):
+        _instaprism_conditional_csr_sample_nb(
+            indices,
+            data,
+            indptr[n],
+            indptr[n + 1],
+            phi_gk,
+            theta_fixed[n],
+            fixed_mask,
+            free_idx,
+            tau[n],
+            max_iter,
+            tol,
+            theta_NK[n],
+        )
+    return theta_NK
+
+
+@numba.njit(parallel=True, cache=True)
+def _instaprism_batch_conditional_csr_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_fixed: np.ndarray,
+    fixed_mask: np.ndarray,
+    free_idx: np.ndarray,
+    tau: np.ndarray,
+    max_iter: int,
+    tol: float,
+) -> np.ndarray:
+    N = indptr.shape[0] - 1
+    K = phi_gk.shape[1]
+    theta_NK = np.empty((N, K))
+    for n in prange(N):
+        _instaprism_conditional_csr_sample_nb(
+            indices,
+            data,
+            indptr[n],
+            indptr[n + 1],
+            phi_gk,
+            theta_fixed[n],
+            fixed_mask,
+            free_idx,
+            tau[n],
+            max_iter,
+            tol,
+            theta_NK[n],
+        )
+    return theta_NK
+
+
 def sample_joint_conditional_instaprism(
     X_n: np.ndarray,
     phi: np.ndarray,
@@ -428,19 +625,45 @@ class InstaPrismBackend:
         n_jobs: int = 1,
         progress: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        # These backends consume the whole mixture at once, so a sparse
-        # mixture (now allowed, see ``new_prism._float64_keep_sparse``) is
-        # densified here to keep behaviour identical to before.
-        X = ensure_dense(X)
         options = self.normalize_options(options)
-        X = np.asarray(X, dtype=np.float64)
         phi = np.asarray(phi, dtype=np.float64)
+        csr = as_sorted_csr(X)
+        if csr is not None:
+            phi_gk = _phi_positive_gk(phi)
+            data_f64 = np.asarray(csr.data, dtype=np.float64)
+            use_par = n_jobs > 1 and csr.shape[0] > 1 and _parallel_is_safe()
+            if use_par:
+                set_numba_threads(min(n_jobs, csr.shape[0]))
+                numba.set_parallel_chunksize(1)
+            else:
+                set_numba_threads(1)
+            theta_NK, theta_cv_NK = _instaprism_batch_theta_csr_nb(
+                csr.indptr,
+                csr.indices,
+                data_f64,
+                phi_gk,
+                int(options["max_iter"]),
+                float(options["tol"]),
+                float(options["alpha"]),
+            )
+            if use_par:
+                Z_NGK = _expected_z_batch_csr_nb(
+                    csr.indptr, csr.indices, data_f64, phi_gk, theta_NK
+                )
+            else:
+                Z_NGK = _expected_z_batch_csr_serial_nb(
+                    csr.indptr, csr.indices, data_f64, phi_gk, theta_NK
+                )
+            return Z_NGK, theta_NK, theta_cv_NK, 0.0
+
+        X = ensure_dense(X)
+        X = np.asarray(X, dtype=np.float64)
         phi_positive = _phi_with_offset(phi)
         # alpha=0.0: InstaPrism has no pseudocount (see ``_instaprism_theta_nb``).
         theta_NK, _ = batched_fixed_point(
             X, phi_positive, int(options["max_iter"]), float(options["tol"]), 0.0, n_jobs
         )
-        set_numba_threads(min(n_jobs, X.shape[0]))
+        set_numba_threads(min(n_jobs, max(1, X.shape[0])))
         numba.set_parallel_chunksize(1)
         Z_NGK = expected_z_batch_nb(X, np.ascontiguousarray(phi_positive.T), theta_NK)
         return Z_NGK, theta_NK, _theta_cv_placeholder(theta_NK), 0.0
@@ -523,28 +746,92 @@ class InstaPrismBackend:
         Output is bitwise identical to the per-sample path; see
         ``_instaprism_batch_theta_tumor_nb`` for what that requires.
         """
-        # These backends consume the whole mixture at once, so a sparse
-        # mixture (now allowed, see ``new_prism._float64_keep_sparse``) is
-        # densified here to keep behaviour identical to before.
-        mixture = ensure_dense(mixture)
         options = self.normalize_options(options)
-        X = np.asarray(mixture, dtype=np.float64)
         psi_mal = np.asarray(psi_mal, dtype=np.float64)
         psi_env = np.asarray(psi_env, dtype=np.float64)
         psi_env_gk = np.ascontiguousarray(psi_env.T)
         env_positive = psi_env[psi_env > 0.0]
-        set_numba_threads(min(n_jobs, X.shape[0]))
+        env_max_g = psi_env.max(axis=0) if psi_env.shape[0] else np.zeros(mixture.shape[1])
+        env_min_pos = float(env_positive.min()) if env_positive.size else np.inf
+        set_numba_threads(min(n_jobs, max(1, mixture.shape[0])))
         numba.set_parallel_chunksize(1)
+        csr = as_sorted_csr(mixture)
+        if csr is not None:
+            return _instaprism_batch_theta_tumor_csr_nb(
+                csr.indptr,
+                csr.indices,
+                np.asarray(csr.data, dtype=np.float64),
+                psi_mal,
+                psi_env_gk,
+                env_max_g,
+                env_min_pos,
+                int(options["max_iter"]),
+                float(options["tol"]),
+                float(options["alpha"]),
+            )
+        X = np.asarray(ensure_dense(mixture), dtype=np.float64)
         return _instaprism_batch_theta_tumor_nb(
             X,
             psi_mal,
             psi_env_gk,
-            psi_env.max(axis=0) if psi_env.shape[0] else np.zeros(X.shape[1]),
-            float(env_positive.min()) if env_positive.size else np.inf,
+            env_max_g,
+            env_min_pos,
             int(options["max_iter"]),
             float(options["tol"]),
             float(options["alpha"]),
         )
+
+    def _run_conditional_theta_csr(
+        self,
+        csr: object,
+        phi_gk: np.ndarray,
+        theta_fixed: np.ndarray,
+        fixed_mask: np.ndarray,
+        free_idx: np.ndarray,
+        max_iter: int,
+        tol: float,
+        n_jobs: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        data_f64 = np.asarray(csr.data, dtype=np.float64)  # type: ignore[attr-defined]
+        N = csr.shape[0]  # type: ignore[attr-defined]
+        tau = np.ones(N, dtype=np.float64)
+        for k in np.flatnonzero(fixed_mask):
+            tau = tau - theta_fixed[:, k]
+        if bool(np.any(tau < -1e-8)):
+            raise ValueError("fixed theta entries sum to more than one")
+        if bool(np.any(theta_fixed[:, fixed_mask] < 0)):
+            raise ValueError("fixed theta entries must be non-negative")
+        tau = np.maximum(tau, 0.0)
+        free_i64 = np.ascontiguousarray(free_idx, dtype=np.int64)
+        if n_jobs == 1 or N <= 1 or not _parallel_is_safe():
+            theta_NK = _instaprism_batch_conditional_csr_serial_nb(
+                csr.indptr,  # type: ignore[attr-defined]
+                csr.indices,  # type: ignore[attr-defined]
+                data_f64,
+                phi_gk,
+                theta_fixed,
+                fixed_mask,
+                free_i64,
+                tau,
+                max_iter,
+                tol,
+            )
+        else:
+            set_numba_threads(min(n_jobs, N))
+            numba.set_parallel_chunksize(1)
+            theta_NK = _instaprism_batch_conditional_csr_nb(
+                csr.indptr,  # type: ignore[attr-defined]
+                csr.indices,  # type: ignore[attr-defined]
+                data_f64,
+                phi_gk,
+                theta_fixed,
+                fixed_mask,
+                free_i64,
+                tau,
+                max_iter,
+                tol,
+            )
+        return theta_NK, data_f64
 
     def run_all_joint_conditional(
         self,
@@ -556,19 +843,40 @@ class InstaPrismBackend:
         n_jobs: int = 1,
         progress: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        # These backends consume the whole mixture at once, so a sparse
-        # mixture (now allowed, see ``new_prism._float64_keep_sparse``) is
-        # densified here to keep behaviour identical to before.
-        X = ensure_dense(X)
         options = self.normalize_options(options)
-        X = np.asarray(X, dtype=np.float64)
         phi = np.asarray(phi, dtype=np.float64)
         theta_fixed = np.asarray(theta_fixed, dtype=np.float64)
         fixed_mask = np.asarray(fixed_mask, dtype=bool)
 
         _, _, _, _, free_idx, _ = _validate_conditional_inputs(
-            X[0], phi, theta_fixed[0], fixed_mask
+            dense_rows(X, 0, 1)[0], phi, theta_fixed[0], fixed_mask
         )
+        csr = as_sorted_csr(X)
+        if csr is not None:
+            phi_gk = _phi_positive_gk(phi)
+            theta_NK, data_f64 = self._run_conditional_theta_csr(
+                csr,
+                phi_gk,
+                theta_fixed,
+                fixed_mask,
+                free_idx,
+                int(options["max_iter"]),
+                float(options["tol"]),
+                n_jobs,
+            )
+            if n_jobs == 1 or csr.shape[0] <= 1 or not _parallel_is_safe():
+                Z_NGK = _expected_z_batch_csr_serial_nb(
+                    csr.indptr, csr.indices, data_f64, phi_gk, theta_NK
+                )
+            else:
+                set_numba_threads(min(n_jobs, csr.shape[0]))
+                numba.set_parallel_chunksize(1)
+                Z_NGK = _expected_z_batch_csr_nb(
+                    csr.indptr, csr.indices, data_f64, phi_gk, theta_NK
+                )
+            return Z_NGK, theta_NK, _theta_cv_placeholder(theta_NK), 0.0
+
+        X = np.asarray(ensure_dense(X), dtype=np.float64)
         phi_positive = _phi_with_offset(phi)
         theta_NK, _ = batched_fixed_point(
             X,
@@ -581,7 +889,7 @@ class InstaPrismBackend:
             fixed_mask=fixed_mask,
             free_idx=free_idx,
         )
-        set_numba_threads(min(n_jobs, X.shape[0]))
+        set_numba_threads(min(n_jobs, max(1, X.shape[0])))
         numba.set_parallel_chunksize(1)
         Z_NGK = expected_z_batch_nb(X, np.ascontiguousarray(phi_positive.T), theta_NK)
         return Z_NGK, theta_NK, _theta_cv_placeholder(theta_NK), 0.0
@@ -596,17 +904,41 @@ class InstaPrismBackend:
         n_jobs: int = 1,
         progress: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        """Conditional E-step returning ``Z_gt`` ``(G, K)`` via BLAS without ``(N, G, K)``."""
-        X = ensure_dense(X)
+        """Conditional E-step returning ``Z_gt`` ``(G, K)`` without ``(N, G, K)``."""
         options = self.normalize_options(options)
-        X = np.asarray(X, dtype=np.float64)
         phi = np.asarray(phi, dtype=np.float64)
         theta_fixed = np.asarray(theta_fixed, dtype=np.float64)
         fixed_mask = np.asarray(fixed_mask, dtype=bool)
 
         _, _, _, _, free_idx, _ = _validate_conditional_inputs(
-            X[0], phi, theta_fixed[0], fixed_mask
+            dense_rows(X, 0, 1)[0], phi, theta_fixed[0], fixed_mask
         )
+        csr = as_sorted_csr(X)
+        if csr is not None:
+            phi_gk = _phi_positive_gk(phi)
+            theta_NK, data_f64 = self._run_conditional_theta_csr(
+                csr,
+                phi_gk,
+                theta_fixed,
+                fixed_mask,
+                free_idx,
+                int(options["max_iter"]),
+                float(options["tol"]),
+                n_jobs,
+            )
+            if n_jobs == 1 or csr.shape[0] <= 1 or not _parallel_is_safe():
+                Z_gt = _expected_z_gt_csr_serial_nb(
+                    csr.indptr, csr.indices, data_f64, phi_gk, theta_NK
+                )
+            else:
+                workers = set_numba_threads(min(n_jobs, csr.shape[0]))
+                numba.set_parallel_chunksize(1)
+                Z_gt = _expected_z_gt_csr_nb(
+                    csr.indptr, csr.indices, data_f64, phi_gk, theta_NK, workers
+                )
+            return Z_gt, theta_NK, _theta_cv_placeholder(theta_NK), 0.0
+
+        X = np.asarray(ensure_dense(X), dtype=np.float64)
         phi_positive = _phi_with_offset(phi)
         theta_NK, _ = batched_fixed_point(
             X,

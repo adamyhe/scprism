@@ -363,6 +363,234 @@ if _TRITON_AVAILABLE:
             mask=k_mask,
         )
 
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_G": 128}, num_warps=2, num_stages=2),
+            triton.Config({"BLOCK_G": 256}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_G": 512}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_G": 1024}, num_warps=8, num_stages=2),
+            triton.Config({"BLOCK_G": 2048}, num_warps=8, num_stages=3),
+        ],
+        key=["G", "K_env"],
+    )
+    @triton.jit
+    def _fused_tumor_fixed_point_kernel(
+        psi_mal_ptr,  # (N, G)
+        psi_env_ptr,  # (K_env, G) shared
+        offset_ptr,  # (N,) per-sample InstaPrism positive offset
+        x_ptr,  # (N, G)
+        theta_out_ptr,  # (N, K_env + 1)
+        K_env,
+        G,
+        stride_mal_n,
+        stride_mal_g,
+        stride_env_k,
+        stride_env_g,
+        stride_x_n,
+        stride_x_g,
+        stride_th_n,
+        stride_th_k,
+        max_iter,
+        tol,
+        eps,
+        CHECK_TOL: tl.constexpr,
+        BLOCK_K_ENV: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        """Single-launch persistent tumor-mode InstaPrism fixed-point solver.
+
+        Runs the full EM loop for sample ``n`` in one CTA with ``theta`` held in
+        registers and per-sample early convergence (``CHECK_TOL=True``),
+        eliminating per-iteration kernel launches and host syncs.
+        """
+        pid_n = tl.program_id(0).to(tl.int64)
+        off_n = tl.load(offset_ptr + pid_n).to(tl.float32)
+        k_offsets = tl.arange(0, BLOCK_K_ENV)
+        k_mask = k_offsets < K_env
+        inv_k = 1.0 / (K_env + 1)
+        th_mal = inv_k
+        th_env = tl.where(k_mask, inv_k, 0.0)
+
+        mal_row = psi_mal_ptr + pid_n * stride_mal_n
+        x_row = x_ptr + pid_n * stride_x_n
+
+        if CHECK_TOL:
+            it = 0
+            active = 1
+            while (it < max_iter) & (active != 0):
+                acc_mal = 0.0
+                acc_env = tl.zeros((BLOCK_K_ENV,), dtype=tl.float32)
+                for g_start in range(0, G, BLOCK_G):
+                    g_offsets = g_start + tl.arange(0, BLOCK_G)
+                    g_mask = g_offsets < G
+                    mal_g = tl.load(mal_row + g_offsets * stride_mal_g, mask=g_mask, other=0.0)
+                    mal_g = tl.where(g_mask, mal_g + off_n, 0.0)
+                    env_ptrs = (
+                        psi_env_ptr
+                        + k_offsets[:, None] * stride_env_k
+                        + g_offsets[None, :] * stride_env_g
+                    )
+                    valid_kg = k_mask[:, None] & g_mask[None, :]
+                    env_tile = tl.load(env_ptrs, mask=valid_kg, other=0.0)
+                    env_tile = tl.where(valid_kg, env_tile + off_n, 0.0)
+                    denom = mal_g * th_mal + tl.sum(env_tile * th_env[:, None], axis=0)
+                    x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
+                    y = x / tl.maximum(denom, eps)
+                    acc_mal += tl.sum(mal_g * y, axis=0)
+                    acc_env += tl.sum(env_tile * y[None, :], axis=1)
+                eta_mal = th_mal * acc_mal
+                eta_env = th_env * acc_env
+                eta_sum = tl.maximum(eta_mal + tl.sum(eta_env, axis=0), eps)
+                new_mal = eta_mal / eta_sum
+                new_env = tl.where(k_mask, eta_env / eta_sum, 0.0)
+                diff_mal = tl.abs(new_mal - th_mal)
+                diff_env = tl.max(tl.abs(new_env - th_env), axis=0)
+                if tl.maximum(diff_mal, diff_env) < tol:
+                    active = 0
+                th_mal = new_mal
+                th_env = new_env
+                it += 1
+        else:
+            for _ in range(max_iter):
+                acc_mal = 0.0
+                acc_env = tl.zeros((BLOCK_K_ENV,), dtype=tl.float32)
+                for g_start in range(0, G, BLOCK_G):
+                    g_offsets = g_start + tl.arange(0, BLOCK_G)
+                    g_mask = g_offsets < G
+                    mal_g = tl.load(mal_row + g_offsets * stride_mal_g, mask=g_mask, other=0.0)
+                    mal_g = tl.where(g_mask, mal_g + off_n, 0.0)
+                    env_ptrs = (
+                        psi_env_ptr
+                        + k_offsets[:, None] * stride_env_k
+                        + g_offsets[None, :] * stride_env_g
+                    )
+                    valid_kg = k_mask[:, None] & g_mask[None, :]
+                    env_tile = tl.load(env_ptrs, mask=valid_kg, other=0.0)
+                    env_tile = tl.where(valid_kg, env_tile + off_n, 0.0)
+                    denom = mal_g * th_mal + tl.sum(env_tile * th_env[:, None], axis=0)
+                    x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
+                    y = x / tl.maximum(denom, eps)
+                    acc_mal += tl.sum(mal_g * y, axis=0)
+                    acc_env += tl.sum(env_tile * y[None, :], axis=1)
+                eta_mal = th_mal * acc_mal
+                eta_env = th_env * acc_env
+                eta_sum = tl.maximum(eta_mal + tl.sum(eta_env, axis=0), eps)
+                th_mal = eta_mal / eta_sum
+                th_env = tl.where(k_mask, eta_env / eta_sum, 0.0)
+
+        tl.store(theta_out_ptr + pid_n * stride_th_n, th_mal)
+        tl.store(
+            theta_out_ptr + pid_n * stride_th_n + (k_offsets + 1) * stride_th_k,
+            th_env,
+            mask=k_mask,
+        )
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_G": 128}, num_warps=2, num_stages=2),
+            triton.Config({"BLOCK_G": 256}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_G": 512}, num_warps=4, num_stages=2),
+            triton.Config({"BLOCK_G": 1024}, num_warps=8, num_stages=2),
+            triton.Config({"BLOCK_G": 2048}, num_warps=8, num_stages=3),
+        ],
+        key=["G", "K_free"],
+    )
+    @triton.jit
+    def _fused_conditional_fixed_point_kernel(
+        phi_free_ptr,  # (K_free, G)
+        denom_fix_ptr,  # (N, G)
+        x_ptr,  # (N, G)
+        tau_ptr,  # (N,)
+        theta_out_ptr,  # (N, K_free)
+        K_free,
+        G,
+        stride_pf_k,
+        stride_pf_g,
+        stride_df_n,
+        stride_df_g,
+        stride_x_n,
+        stride_x_g,
+        stride_th_n,
+        stride_th_k,
+        max_iter,
+        tol,
+        eps,
+        CHECK_TOL: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        """Single-launch persistent conditional fixed-point solver (tumor embedding E-step)."""
+        pid_n = tl.program_id(0).to(tl.int64)
+        k_offsets = tl.arange(0, BLOCK_K)
+        k_mask = k_offsets < K_free
+        tau_n = tl.load(tau_ptr + pid_n).to(tl.float32)
+        if tau_n <= 0.0:
+            tl.store(
+                theta_out_ptr + pid_n * stride_th_n + k_offsets * stride_th_k,
+                tl.zeros((BLOCK_K,), dtype=tl.float32),
+                mask=k_mask,
+            )
+            return
+
+        th = tl.where(k_mask, tau_n / K_free, 0.0)
+        df_row = denom_fix_ptr + pid_n * stride_df_n
+        x_row = x_ptr + pid_n * stride_x_n
+
+        if CHECK_TOL:
+            it = 0
+            active = 1
+            while (it < max_iter) & (active != 0):
+                acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+                for g_start in range(0, G, BLOCK_G):
+                    g_offsets = g_start + tl.arange(0, BLOCK_G)
+                    g_mask = g_offsets < G
+                    df = tl.load(df_row + g_offsets * stride_df_g, mask=g_mask, other=0.0)
+                    pf = tl.load(
+                        phi_free_ptr
+                        + k_offsets[:, None] * stride_pf_k
+                        + g_offsets[None, :] * stride_pf_g,
+                        mask=k_mask[:, None] & g_mask[None, :],
+                        other=0.0,
+                    )
+                    denom = df + tl.sum(pf * th[:, None], axis=0)
+                    x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
+                    y = x / tl.maximum(denom, eps)
+                    acc += tl.sum(pf * y[None, :], axis=1)
+                eta = th * acc
+                eta_sum = tl.maximum(tl.sum(eta, axis=0), eps)
+                new_th = tl.where(k_mask, tau_n * (eta / eta_sum), 0.0)
+                if tl.max(tl.abs(new_th - th), axis=0) < tol:
+                    active = 0
+                th = new_th
+                it += 1
+        else:
+            for _ in range(max_iter):
+                acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+                for g_start in range(0, G, BLOCK_G):
+                    g_offsets = g_start + tl.arange(0, BLOCK_G)
+                    g_mask = g_offsets < G
+                    df = tl.load(df_row + g_offsets * stride_df_g, mask=g_mask, other=0.0)
+                    pf = tl.load(
+                        phi_free_ptr
+                        + k_offsets[:, None] * stride_pf_k
+                        + g_offsets[None, :] * stride_pf_g,
+                        mask=k_mask[:, None] & g_mask[None, :],
+                        other=0.0,
+                    )
+                    denom = df + tl.sum(pf * th[:, None], axis=0)
+                    x = tl.load(x_row + g_offsets * stride_x_g, mask=g_mask, other=0.0)
+                    y = x / tl.maximum(denom, eps)
+                    acc += tl.sum(pf * y[None, :], axis=1)
+                eta = th * acc
+                eta_sum = tl.maximum(tl.sum(eta, axis=0), eps)
+                th = tl.where(k_mask, tau_n * (eta / eta_sum), 0.0)
+
+        tl.store(
+            theta_out_ptr + pid_n * stride_th_n + k_offsets * stride_th_k,
+            th,
+            mask=k_mask,
+        )
+
 
 def triton_denom_y(
     phi: torch.Tensor, theta: torch.Tensor, x: torch.Tensor, eps: float = 1e-40
@@ -510,3 +738,100 @@ def triton_fused_z_tumor(
         BLOCK_K_ENV=block_k_env,
     )
     return z
+
+
+def triton_tumor_fixed_point(
+    psi_mal: torch.Tensor,
+    psi_env: torch.Tensor,
+    offset: torch.Tensor,
+    x: torch.Tensor,
+    max_iter: int,
+    tol: float = 0.0,
+    eps: float = 1e-40,
+) -> torch.Tensor:
+    """Single-launch persistent tumor-mode InstaPrism fixed-point solver.
+
+    Returns ``theta`` of shape ``(N, K_env + 1)`` directly from ``psi_mal``,
+    shared ``psi_env``, per-sample ``offset``, and ``x`` without intermediate
+    kernel launches or host synchronization.
+    """
+    n, g = psi_mal.shape
+    k_env = psi_env.shape[0]
+    k = k_env + 1
+    theta = torch.empty((n, k), device=psi_mal.device, dtype=psi_mal.dtype)
+    if n == 0:
+        return theta
+    block_k_env = max(1, triton.next_power_of_2(k_env))
+    off_1d = offset.reshape(n).contiguous()
+    grid = (n,)
+    _fused_tumor_fixed_point_kernel[grid](
+        psi_mal,
+        psi_env,
+        off_1d,
+        x,
+        theta,
+        k_env,
+        g,
+        psi_mal.stride(0),
+        psi_mal.stride(1),
+        psi_env.stride(0),
+        psi_env.stride(1),
+        x.stride(0),
+        x.stride(1),
+        theta.stride(0),
+        theta.stride(1),
+        int(max_iter),
+        float(tol),
+        float(eps),
+        CHECK_TOL=tol > 0.0,
+        BLOCK_K_ENV=block_k_env,
+    )
+    return theta
+
+
+def triton_conditional_fixed_point(
+    phi_free: torch.Tensor,
+    denom_fixed: torch.Tensor,
+    x: torch.Tensor,
+    tau: torch.Tensor,
+    max_iter: int,
+    tol: float = 0.0,
+    eps: float = 1e-40,
+) -> torch.Tensor:
+    """Single-launch persistent conditional InstaPrism fixed-point solver.
+
+    Returns ``theta_free`` of shape ``(N, K_free)`` directly from shared
+    ``phi_free`` ``(K_free, G)``, loop-invariant ``denom_fixed`` ``(N, G)``,
+    ``x`` ``(N, G)``, and per-sample free mass ``tau`` ``(N,)``.
+    """
+    n, g = x.shape
+    k_free = phi_free.shape[0]
+    theta_free = torch.empty((n, k_free), device=x.device, dtype=x.dtype)
+    if n == 0 or k_free == 0:
+        return theta_free
+    block_k = max(1, triton.next_power_of_2(k_free))
+    tau_1d = tau.reshape(n).contiguous()
+    grid = (n,)
+    _fused_conditional_fixed_point_kernel[grid](
+        phi_free,
+        denom_fixed,
+        x,
+        tau_1d,
+        theta_free,
+        k_free,
+        g,
+        phi_free.stride(0),
+        phi_free.stride(1),
+        denom_fixed.stride(0),
+        denom_fixed.stride(1),
+        x.stride(0),
+        x.stride(1),
+        theta_free.stride(0),
+        theta_free.stride(1),
+        int(max_iter),
+        float(tol),
+        float(eps),
+        CHECK_TOL=tol > 0.0,
+        BLOCK_K=block_k,
+    )
+    return theta_free

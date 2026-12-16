@@ -4,6 +4,33 @@ All notable changes to `scprism` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Optional single-launch warp-parallel CUDA C++ extension (`src/scprism/sampler/cuda_ext.py`, `src/scprism/sampler/cuda_ext/scprism_cuda_kernels.cu`):**
+  - Provides warp-parallel single-launch CUDA kernels for exact/Poisson Gibbs sampling (joint, merged-type, theta-only, tumor-mode, and conditional embedding) and InstaPrism fixed-point inference (shared, tumor-mode, and conditional) in both `float32` and `float64` on NVIDIA GPUs (compute capability >= 6.0).
+  - Supports JIT compilation via `torch.utils.cpp_extension` with a zero-ninja `nvcc --shared` + `ctypes` fallback. Opt-in via `use_cuda_ext=True` on `TorchGibbsBackend` / `TorchInstaPrismBackend`, or auto-dispatched when `use_cuda_ext=None` in `float64` CUDA mode or when Triton is unavailable.
+- **Optional exact BayesPrism Gibbs ELBO (`compute_elbo=True`):**
+  - Added exact BayesPrism conditional-EM ELBO evaluation inside Numba CPU (`numba_gibbs.py`), fused Triton GPU (`triton_gibbs.py`, computing per-gene `lgamma` in FP32 with FP64 accumulation to avoid consumer GeForce FP64 stalls), and CUDA-extension Gibbs kernels.
+
+### Changed
+
+- **Fused persistent Triton fixed-point loops (`src/scprism/sampler/triton_kernels.py`):**
+  - Fused tumor-mode final theta and conditional tumor-embedding E-steps into single-launch persistent Triton kernels (pipelined without per-tile max branches when `tol == 0`).
+  - On TCGA-GBM (`N=169, G=16,145, K=73, C=6`), cuts CUDA InstaPrism end-to-end deconvolution from **0.092 s to 0.067 s** (`final_theta` 25.6 ms → 8.0 ms; **517× faster** than R InstaPrism), 5,000-tumor cohort scaling from **0.93 s to 0.87 s**, and 20-cycle CUDA fixed-point tumor-program embedding from **0.65 s to 0.46 s** (**71× faster** than 20-cycle GPU Gibbs MCEM; E-step 332 ms → 126 ms).
+- **Faster Triton GPU Gibbs sampling (`src/scprism/sampler/triton_gibbs.py`):**
+  - Replaced geometric binomial inversion with exact BINV + Bernoulli zero-squeeze and added Poisson CDF inversion + zero-squeeze inside the fused Triton allocation kernel.
+  - On TCGA-GBM, cuts exact GPU Gibbs deconvolution from **8.06 s to 7.10 s** (**517× faster** than 8-core R BayesPrism), 5,000-tumor scaling from **4.0 min to 3.48 min**, and 20-cycle GPU Gibbs embedding from **35.9 s to 32.9 s** (even with exact ELBO enabled on every cycle), and speeds up hybrid `compute_cv=True` GPU deconvolution (**0.92 s**) and embedding (**2.10 s**).
+- **Zero-densification sparse CSR paths & worker-local `Z_gt` accumulators (`instaprism_backend.py`, `_allocation.py`, `numpy_backend.py`):**
+  - Extended `InstaPrismBackend` with native zero-densification Numba CSR kernels for `run_all_joint`, `run_all_theta_only_tumor`, `run_all_joint_conditional`, and `run_all_joint_conditional_stats`, using worker-local `(n_workers, G, K)` accumulators so sparse mixtures stay sparse end-to-end.
+- **Non-Triton `TorchGibbsBackend.run_all_joint_merged` (`torch_backend.py`, `_torch_gibbs_kernels.py`):**
+  - Supported direct cell-type-merged `Z` accumulation on eager PyTorch CPU/CUDA/ROCm Gibbs paths, avoiding `(N, G, K_state)` materialization when `keep_cell_state_z=False`.
+
+### Fixed
+
+- `TorchInstaPrismBackend(use_triton=None)` now auto-enables Triton consistently with `TorchGibbsBackend` rather than treating `None` as falsy.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

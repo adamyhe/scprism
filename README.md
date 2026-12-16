@@ -10,14 +10,14 @@
 ## Features
 
 - Full BayesPrism/InstaPrism workflow via class methods on `Prism` (`Prism.from_counts()`, `Prism.from_adata()`, `prism.run()`) and `SCPrism` (`res.update_theta()`, `res.get_fraction()`, `res.get_exp()`, `res.rebuild_cell_type_z()`, `res.to_adata()`), plus scverse-style preprocessing helpers under `scprism.pp` (`cleanup_genes()`, `select_gene_type()`, `get_exp_stat()`, `select_marker()`).
-- **Constrained fixed-point tumor-program embedding** via conditional EM: `res.learn_embedding()` and `res.learn_embedding_nmf()` default to `method="fixed_point"`, a deterministic constrained fixed-point E-step (~55× faster on GPU than 20-cycle Gibbs MCEM, `r = 0.9999` on program weights and profiles); pass `method="gibbs"` for BayesPrism-equivalent Monte Carlo EM.
+- **Constrained fixed-point tumor-program embedding** via conditional EM: `res.learn_embedding()` and `res.learn_embedding_nmf()` default to `method="fixed_point"`, a deterministic constrained fixed-point E-step (~71× faster on GPU than 20-cycle Gibbs MCEM, `r = 0.9999` on program weights and profiles); pass `method="gibbs"` for BayesPrism-equivalent Monte Carlo EM.
 - **Hybrid fast uncertainty (`compute_cv=True`)** across both deconvolution (`prism.run(method="instaprism", compute_cv=True)`) and tumor embedding (`res.learn_embedding(method="fixed_point", compute_cv=True)`): runs fast deterministic fixed-point inference to solve for the updated reference (`psi`) or programs (`eta`), then performs a single conditional Gibbs pass at convergence to recover posterior coefficients of variation (`theta_cv` or `omega_cv`) 7–15× faster than full Gibbs.
 - Unified CPU and GPU backends:
 
 | Mode | Backends | Notes |
 | --- | --- | --- |
-| `method="bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Full Gibbs sampling: exact multinomial or `allocation_sampler="poisson"` (fused SIMD-tiled Numba CPU kernels + fused Triton CUDA allocation & Dirichlet kernels on NVIDIA Volta+ GPUs) |
-| `method="instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Deterministic fixed point matching R InstaPrism to ~2.7e-14 on CPU (BLAS GEMM / Numba CSR) + CUDA-graphed / factored Triton and Apple MPS GPU |
+| `method="bayesprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Full Gibbs sampling: exact multinomial or `allocation_sampler="poisson"` (fused SIMD-tiled Numba CPU kernels, fused Triton CUDA kernels on NVIDIA Volta+ GPUs, and optional warp-parallel CUDA C++ extension for FP32/FP64) |
+| `method="instaprism"` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"`, `"torch_mps"` | Deterministic fixed point matching R InstaPrism to ~2.7e-14 on CPU (BLAS GEMM / zero-densification Numba CSR) + CUDA-graphed / persistent Triton, optional CUDA C++ extension, and Apple MPS GPU |
 | `method="instaprism", compute_cv=True` | `"numpy"`, `"torch"`, `"torch_cpu"`, `"torch_cuda"` | Hybrid mode: InstaPrism Stages 1–2 + single BayesPrism Gibbs final pass to emit posterior `theta_cv` |
 
 - Direct scverse / `AnnData` I/O (`Prism.from_adata()`, `res.to_adata()`) without requiring `anndata` or `scanpy` as dependencies.

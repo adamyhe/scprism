@@ -225,7 +225,7 @@ What each backend does with it:
 | backend | behaviour with a sparse mixture |
 | --- | --- |
 | `torch_*` (CPU/CUDA/MPS) | Densifies **one chunk at a time**; peak host memory is one chunk rather than the full matrix. |
-| `instaprism` (NumPy/Numba) | Runs a **CSR kernel** over stored entries only — nothing is densified, and output is bitwise identical to the dense path. |
+| `instaprism` (NumPy/Numba) | Runs **zero-densification CSR kernels** over stored entries across joint, theta-only, tumor-mode, and conditional embedding passes (with worker-local `Z_gt` accumulators) — nothing is densified, and output matches the dense path. |
 
 Passing a dense array keeps the standard dense path in all cases.
 

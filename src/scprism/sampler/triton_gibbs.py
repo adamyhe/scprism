@@ -116,42 +116,41 @@ if _TRITON_AVAILABLE:
         use_inv = (np_prod < 10.0) & (~trivial)
         pp = tl.where(trivial, 0.25, pp)  # keep masked lanes' math finite
 
-        # Inversion: count geometric waiting times until they exceed n.
-        # Consume all 4 uniforms from each Philox-4x32 call before refilling.
+        # Zero-squeeze + BINV (Kachitvichyanukul & Schmeiser 1988) in
+        # complementary survival form: P(X >= 1) = 1 - exp(n * log1p(-pp)) <= n*pp.
+        # Lanes with u >= n*pp exit before any transcendental op; survivors
+        # invert the PMF recurrence with a single Philox uniform and no log/exp
+        # inside the loop (k=1 peeled without division).
         num = tl.zeros_like(n)
         if tl.max(use_inv.to(tl.int32), axis=0) > 0:
-            logq = libdevice.log1p(-pp)
-            geom_sum = tl.zeros_like(n)
-            active = use_inv
-            rnd = 0
-            while tl.max(active.to(tl.int32), axis=0) > 0:
-                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs, n_rounds=_PHILOX_ROUNDS)
-                rnd += 1
-                wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u0), logq)), 1.0)
-                geom_sum = tl.where(active, geom_sum + wait, geom_sum)
-                done = active & (geom_sum > n)
-                num = tl.where(active & ~done, num + 1.0, num)
-                active = active & ~done
+            u = tl.rand(key, offs, n_rounds=_PHILOX_ROUNDS)
+            active = use_inv & (u < np_prod)
+            if tl.max(active.to(tl.int32), axis=0) > 0:
+                x = n * libdevice.log1p(-pp)
+                pk = libdevice.exp(x)
+                p_gt0 = tl.where(
+                    x > -1e-2,
+                    -x * (1.0 + x * (0.5 + x * (1.0 / 6.0))),
+                    1.0 - pk,
+                )
+                active = active & (u < p_gt0)
                 if tl.max(active.to(tl.int32), axis=0) > 0:
-                    wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u1), logq)), 1.0)
-                    geom_sum = tl.where(active, geom_sum + wait, geom_sum)
-                    done = active & (geom_sum > n)
-                    num = tl.where(active & ~done, num + 1.0, num)
-                    active = active & ~done
-                    if tl.max(active.to(tl.int32), axis=0) > 0:
-                        wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u2), logq)), 1.0)
-                        geom_sum = tl.where(active, geom_sum + wait, geom_sum)
-                        done = active & (geom_sum > n)
-                        num = tl.where(active & ~done, num + 1.0, num)
-                        active = active & ~done
-                        if tl.max(active.to(tl.int32), axis=0) > 0:
-                            wait = tl.maximum(
-                                tl.ceil(tl.div_rn(libdevice.log(1.0 - u3), logq)), 1.0
-                            )
-                            geom_sum = tl.where(active, geom_sum + wait, geom_sum)
-                            done = active & (geom_sum > n)
-                            num = tl.where(active & ~done, num + 1.0, num)
-                            active = active & ~done
+                    r = tl.div_rn(pp, 1.0 - pp)
+                    # Peel k = 1 (most common non-zero outcome; avoids division).
+                    pk = pk * (n * r)
+                    done = active & ((u < pk) | (n <= 1.0))
+                    num = tl.where(done, 1.0, num)
+                    u = tl.where(active & (~done), u - pk, u)
+                    active = active & (~done)
+                    kk = 2.0
+                    while tl.max(active.to(tl.int32), axis=0) > 0:
+                        inv_kk = tl.div_rn(1.0, kk)
+                        pk = pk * ((n - kk + 1.0) * r * inv_kk)
+                        done = active & ((u < pk) | (kk >= n) | (kk >= 110.0))
+                        num = tl.where(done, kk, num)
+                        u = tl.where(active & (~done), u - pk, u)
+                        active = active & (~done)
+                        kk += 1.0
 
         # BTRS (Hormann 1993), exactly as ATen writes it, with loop-invariant
         # constants hoisted and the slow log/Stirling path skipped when all
@@ -228,7 +227,7 @@ if _TRITON_AVAILABLE:
 
     @triton.jit
     def _poisson(lam, key, offs):
-        """Per-lane Poisson(lam): Knuth for ``lam < 10``, PTRS (Hormann 1993) for ``lam >= 10``.
+        """Per-lane Poisson(lam): zero-squeezed inversion (``lam < 10``) and PTRS (``lam >= 10``).
 
         Mirrors ATen's ``sample_poisson`` in pure float32 (no fp64 ``lgamma``,
         which stalls consumer GPUs). The PTRS slow-path log-PMF
@@ -239,38 +238,38 @@ if _TRITON_AVAILABLE:
         ``|t| < 0.15`` so accuracy stays < 1e-4 up to ``lam = 1e7``.
         """
         lam = lam.to(tl.float32)
-        use_knuth = (lam > 0.0) & (lam < 10.0)
+        use_inv = (lam > 0.0) & (lam < 10.0)
         use_ptrs = lam >= 10.0
         lam_safe = tl.where(lam > 0.0, lam, 1.0)
 
         k_small = tl.zeros_like(lam)
-        if tl.max(use_knuth.to(tl.int32), axis=0) > 0:
-            L = libdevice.exp(-lam_safe)
-            prod = tl.full(lam.shape, 1.0, tl.float32)
-            active = use_knuth
-            rnd = 0
-            while tl.max(active.to(tl.int32), axis=0) > 0:
-                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs, n_rounds=_PHILOX_ROUNDS)
-                rnd += 1
-                prod = tl.where(active, prod * (1.0 - u0), prod)
-                still = active & (prod > L)
-                k_small = tl.where(still, k_small + 1.0, k_small)
-                active = still
+        if tl.max(use_inv.to(tl.int32), axis=0) > 0:
+            u = tl.rand(key, offs, n_rounds=_PHILOX_ROUNDS)
+            active = use_inv & (u < lam)
+            if tl.max(active.to(tl.int32), axis=0) > 0:
+                pk = libdevice.exp(-lam_safe)
+                p_gt0 = tl.where(
+                    lam_safe < 1e-2,
+                    lam_safe * (1.0 - lam_safe * (0.5 - lam_safe * (1.0 / 6.0))),
+                    1.0 - pk,
+                )
+                active = active & (u < p_gt0)
                 if tl.max(active.to(tl.int32), axis=0) > 0:
-                    prod = tl.where(active, prod * (1.0 - u1), prod)
-                    still = active & (prod > L)
-                    k_small = tl.where(still, k_small + 1.0, k_small)
-                    active = still
-                    if tl.max(active.to(tl.int32), axis=0) > 0:
-                        prod = tl.where(active, prod * (1.0 - u2), prod)
-                        still = active & (prod > L)
-                        k_small = tl.where(still, k_small + 1.0, k_small)
-                        active = still
-                        if tl.max(active.to(tl.int32), axis=0) > 0:
-                            prod = tl.where(active, prod * (1.0 - u3), prod)
-                            still = active & (prod > L)
-                            k_small = tl.where(still, k_small + 1.0, k_small)
-                            active = still
+                    # Peel k = 1 (avoids division).
+                    pk = pk * lam_safe
+                    done = active & (u < pk)
+                    k_small = tl.where(done, 1.0, k_small)
+                    u = tl.where(active & (~done), u - pk, u)
+                    active = active & (~done)
+                    kk = 2.0
+                    while tl.max(active.to(tl.int32), axis=0) > 0:
+                        inv_kk = tl.div_rn(1.0, kk)
+                        pk = pk * (lam_safe * inv_kk)
+                        done = active & ((u < pk) | (kk >= 110.0))
+                        k_small = tl.where(done, kk, k_small)
+                        u = tl.where(active & (~done), u - pk, u)
+                        active = active & (~done)
+                        kk += 1.0
 
         k_large = tl.zeros_like(lam)
         if tl.max(use_ptrs.to(tl.int32), axis=0) > 0:
@@ -359,7 +358,7 @@ if _TRITON_AVAILABLE:
                     k_large = tl.where(acc, k, k_large)
                     active = active & ~acc
 
-        return tl.where(use_knuth, k_small, tl.where(use_ptrs, k_large, 0.0))
+        return tl.where(use_inv, k_small, tl.where(use_ptrs, k_large, 0.0))
 
     @triton.jit
     def _gamma_f64(a, key, offs):
@@ -448,6 +447,8 @@ if _TRITON_AVAILABLE:
         order_ptr,
         fixed_mask_ptr,
         tau_ptr,
+        elbo_lfact_ptr,
+        elbo_sum_ptr,
         K,
         K_free,
         alpha,
@@ -455,6 +456,7 @@ if _TRITON_AVAILABLE:
         RETAIN: tl.constexpr,
         WRITE_ORDER: tl.constexpr,
         CONDITIONAL: tl.constexpr,
+        COMPUTE_ELBO: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
         """Fused Gibbs theta step: zero Z_nk, draw Dirichlet, retain moments, argsort."""
@@ -498,6 +500,22 @@ if _TRITON_AVAILABLE:
             old_s2 = tl.load(th2_sum_ptr + off, mask=km, other=0.0)
             tl.store(th_sum_ptr + off, old_s + th_ret, mask=km)
             tl.store(th2_sum_ptr + off, old_s2 + th_ret * th_ret, mask=km)
+            if COMPUTE_ELBO:
+                lf = tl.load(elbo_lfact_ptr + n).to(tl.float64)
+                tl.store(elbo_lfact_ptr + n, 0.0)
+                if CONDITIONAL:
+                    pos = km & (th64 > 0.0)
+                    lth = tl.where(pos, libdevice.log(tl.where(pos, th64, 1.0)), 0.0)
+                    step_elbo = -lf + tl.sum(tl.where(pos, (z + (alpha - 1.0)) * lth, 0.0), axis=0)
+                else:
+                    gt1 = km & (z > 1.0)
+                    lfact_znk = tl.sum(
+                        tl.where(gt1, libdevice.lgamma(tl.where(gt1, z + 1.0, 1.0)), 0.0),
+                        axis=0,
+                    )
+                    step_elbo = lfact_znk - lf
+                old_e = tl.load(elbo_sum_ptr + n).to(tl.float64)
+                tl.store(elbo_sum_ptr + n, old_e + step_elbo)
 
         if WRITE_ORDER:
             # Stable descending argsort on non-negative float32 theta via bitcast.
@@ -604,6 +622,7 @@ if _TRITON_AVAILABLE:
         znk_ptr,  # (N, K) fp64, zeroed by the caller
         zsum_ptr,  # (N, G, T_OUT) strided fp64 if RETAIN_MODE==1; (K, G) fp64 if RETAIN_MODE==2
         state_to_type_ptr,  # (K,) int32 when MAP_TYPES else unused
+        elbo_lfact_ptr,  # (N,) fp64 when COMPUTE_ELBO else unused
         G,
         K,
         T_OUT,
@@ -617,6 +636,7 @@ if _TRITON_AVAILABLE:
         SEPARATE_MAL: tl.constexpr,
         HAS_TOTAL: tl.constexpr,
         SORTED: tl.constexpr,
+        COMPUTE_ELBO: tl.constexpr,
         BLOCK_G: tl.constexpr,
     ):
         n = tl.program_id(1).to(tl.int64)
@@ -651,6 +671,7 @@ if _TRITON_AVAILABLE:
         p_rem = total
         zbase = zsum_ptr + n * zsum_stride_n + g * zsum_stride_g
         key_n = seed + n * K * _KEY_STRIDE_C
+        elbo_tile = tl.zeros((), dtype=tl.float64)
         idx = 0
         while (idx < K - 1) & (tl.max(rem, axis=0) > 0.0):
             k = tl.load(order_ptr + n * K + idx).to(tl.int32) if SORTED else idx
@@ -679,6 +700,13 @@ if _TRITON_AVAILABLE:
                     elif RETAIN_MODE == 2:
                         hit = gm & (d > 0.0)
                         tl.atomic_add(zsum_ptr + k * G + g, d.to(tl.float64), mask=hit)
+                    if COMPUTE_ELBO:
+                        gt1 = gm & (d > 1.0)
+                        if tl.max(gt1.to(tl.int32), axis=0) > 0:
+                            # Compute lgamma in fp32 (avoids 1:64 fp64 stall on consumer GPUs;
+                            # ~8e-9 relative error on the sum) and accumulate in fp64.
+                            lf = libdevice.lgamma(tl.where(gt1, d + 1.0, 1.0))
+                            elbo_tile += tl.sum(tl.where(gt1, lf, 0.0).to(tl.float64), axis=0)
                     rem -= d
                 p_rem -= w
             idx += 1
@@ -695,6 +723,14 @@ if _TRITON_AVAILABLE:
             elif RETAIN_MODE == 2:
                 hit = gm & (rem > 0.0)
                 tl.atomic_add(zsum_ptr + last_k * G + g, rem.to(tl.float64), mask=hit)
+            if COMPUTE_ELBO:
+                gt1 = gm & (rem > 1.0)
+                if tl.max(gt1.to(tl.int32), axis=0) > 0:
+                    lf = libdevice.lgamma(tl.where(gt1, rem + 1.0, 1.0))
+                    elbo_tile += tl.sum(tl.where(gt1, lf, 0.0).to(tl.float64), axis=0)
+        if COMPUTE_ELBO:
+            if elbo_tile > 0.0:
+                tl.atomic_add(elbo_lfact_ptr + n, elbo_tile)
 
 
 def triton_gibbs_z(
@@ -711,6 +747,7 @@ def triton_gibbs_z(
     total: "torch.Tensor | None" = None,
     order: "torch.Tensor | None" = None,
     poisson: bool = False,
+    elbo_lfact: "torch.Tensor | None" = None,
 ) -> None:
     """One fused Z draw (exact multinomial or independent Poisson) for every (n, g).
 
@@ -785,6 +822,7 @@ def triton_gibbs_z(
             num_warps=_NUM_WARPS,
         )
     else:
+        compute_elbo = elbo_lfact is not None
         _gibbs_z_kernel[grid](
             phi,
             psi_mal if separate_mal else phi,
@@ -795,6 +833,7 @@ def triton_gibbs_z(
             Z_nk,
             Z_sum if retain_mode > 0 else Z_nk,  # never dereferenced when RETAIN_MODE == 0
             state_to_type if map_types else Z_nk,
+            elbo_lfact if compute_elbo else Z_nk,
             G,
             K,
             t_out,
@@ -808,6 +847,7 @@ def triton_gibbs_z(
             SEPARATE_MAL=separate_mal,
             HAS_TOTAL=has_total,
             SORTED=sorted_k,
+            COMPUTE_ELBO=compute_elbo,
             BLOCK_G=_BLOCK_G,
             num_warps=_NUM_WARPS,
         )
@@ -826,6 +866,8 @@ def triton_dirichlet_step(
     fixed_mask: "torch.Tensor | None" = None,
     tau: "torch.Tensor | None" = None,
     k_free: int = 0,
+    elbo_lfact: "torch.Tensor | None" = None,
+    elbo_sum: "torch.Tensor | None" = None,
 ) -> None:
     """One fused Dirichlet theta update: zeroes ``Z_nk``, draws ``theta``,
     accumulates retained moments, and optionally writes stable descending ``order``.
@@ -837,6 +879,7 @@ def triton_dirichlet_step(
     num_warps = 1 if block_k <= 32 else (2 if block_k <= 128 else 4)
     conditional = fixed_mask is not None
     write_order = order is not None
+    compute_elbo = retain and (elbo_lfact is not None) and (elbo_sum is not None)
     _dirichlet_step_kernel[(N,)](
         Z_nk,
         theta,
@@ -845,6 +888,8 @@ def triton_dirichlet_step(
         order if write_order else Z_nk,
         fixed_mask if conditional else Z_nk,
         tau if conditional else Z_nk,
+        elbo_lfact if compute_elbo else Z_nk,
+        elbo_sum if compute_elbo else Z_nk,
         K,
         k_free if conditional else K,
         float(alpha),
@@ -852,6 +897,7 @@ def triton_dirichlet_step(
         RETAIN=retain,
         WRITE_ORDER=write_order,
         CONDITIONAL=conditional,
+        COMPUTE_ELBO=compute_elbo,
         BLOCK_K=block_k,
         num_warps=num_warps,
     )

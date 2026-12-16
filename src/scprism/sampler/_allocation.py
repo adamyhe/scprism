@@ -18,6 +18,7 @@ import numpy as np
 from numba import prange
 
 from .._threading import set_numba_threads
+from .protocol import as_sorted_csr
 
 
 @numba.njit(cache=True)
@@ -218,6 +219,293 @@ def _expected_z_merged_batch_nb(
     return out
 
 
+@numba.njit(cache=True)
+def _expected_z_merged_into_csr_nb(
+    indices: np.ndarray,
+    data: np.ndarray,
+    lo: int,
+    hi: int,
+    phi_gk: np.ndarray,
+    theta: np.ndarray,
+    state_order: np.ndarray,
+    type_start: np.ndarray,
+    out: np.ndarray,
+    pt: np.ndarray,
+) -> None:
+    """CSR counterpart of ``_expected_z_merged_into_nb`` (zero-densification)."""
+    K = phi_gk.shape[1]
+    n_types = type_start.shape[0] - 1
+    out[:, :] = 0.0
+    for idx in range(lo, hi):
+        x_g = data[idx]
+        if x_g == 0.0:
+            continue
+        g = indices[idx]
+        denom = 0.0
+        for k in range(K):
+            v = phi_gk[g, k] * theta[k]
+            pt[k] = v
+            denom += v
+        if denom <= 0.0:
+            continue
+        scale = x_g / denom
+        for t in range(n_types):
+            acc = 0.0
+            for p in range(type_start[t], type_start[t + 1]):
+                acc += pt[state_order[p]]
+            out[g, t] = scale * acc
+
+
+@numba.njit(cache=True)
+def _expected_z_stats_sample_csr_nb(
+    indices: np.ndarray,
+    data: np.ndarray,
+    lo: int,
+    hi: int,
+    phi_gk: np.ndarray,
+    theta: np.ndarray,
+    state_order: np.ndarray,
+    type_start: np.ndarray,
+    mal_idx: int,
+    Z_gt_acc: np.ndarray,
+    Z_ng_mal_n: np.ndarray,
+    pt: np.ndarray,
+) -> None:
+    """CSR counterpart of ``_expected_z_stats_sample_nb`` (zero-densification)."""
+    K = phi_gk.shape[1]
+    n_types = type_start.shape[0] - 1
+    if mal_idx >= 0:
+        Z_ng_mal_n[:] = 0.0
+    for idx in range(lo, hi):
+        x_g = data[idx]
+        if x_g == 0.0:
+            continue
+        g = indices[idx]
+        denom = 0.0
+        for k in range(K):
+            v = phi_gk[g, k] * theta[k]
+            pt[k] = v
+            denom += v
+        if denom <= 0.0:
+            continue
+        scale = x_g / denom
+        for t in range(n_types):
+            acc = 0.0
+            for p in range(type_start[t], type_start[t + 1]):
+                acc += pt[state_order[p]]
+            val = scale * acc
+            Z_gt_acc[g, t] += val
+            if t == mal_idx:
+                Z_ng_mal_n[g] = val
+
+
+@numba.njit(cache=True)
+def _expected_z_batch_csr_serial_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_NK: np.ndarray,
+) -> np.ndarray:
+    """Serial CSR ``(N, G, K)`` expected allocations."""
+    N = indptr.shape[0] - 1
+    G, K = phi_gk.shape
+    out = np.empty((N, G, K))
+    pt = np.empty(K)
+    for n in range(N):
+        out[n, :, :] = 0.0
+        th = theta_NK[n]
+        for idx in range(indptr[n], indptr[n + 1]):
+            x_g = data[idx]
+            if x_g == 0.0:
+                continue
+            g = indices[idx]
+            denom = 0.0
+            for k in range(K):
+                v = phi_gk[g, k] * th[k]
+                pt[k] = v
+                denom += v
+            if denom <= 0.0:
+                continue
+            scale = x_g / denom
+            for k in range(K):
+                out[n, g, k] = scale * pt[k]
+    return out
+
+
+@numba.njit(parallel=True, cache=True)
+def _expected_z_batch_csr_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_NK: np.ndarray,
+) -> np.ndarray:
+    """Parallel CSR ``(N, G, K)`` expected allocations."""
+    N = indptr.shape[0] - 1
+    G, K = phi_gk.shape
+    out = np.empty((N, G, K))
+    for n in prange(N):
+        out[n, :, :] = 0.0
+        pt = np.empty(K)
+        th = theta_NK[n]
+        for idx in range(indptr[n], indptr[n + 1]):
+            x_g = data[idx]
+            if x_g == 0.0:
+                continue
+            g = indices[idx]
+            denom = 0.0
+            for k in range(K):
+                v = phi_gk[g, k] * th[k]
+                pt[k] = v
+                denom += v
+            if denom <= 0.0:
+                continue
+            scale = x_g / denom
+            for k in range(K):
+                out[n, g, k] = scale * pt[k]
+    return out
+
+
+@numba.njit(cache=True)
+def _expected_z_gt_csr_serial_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_NK: np.ndarray,
+) -> np.ndarray:
+    """Serial CSR ``Z_gt (G, K)`` accumulation without densifying ``X``."""
+    N = indptr.shape[0] - 1
+    G, K = phi_gk.shape
+    Z_gt = np.zeros((G, K))
+    pt = np.empty(K)
+    for n in range(N):
+        th = theta_NK[n]
+        for idx in range(indptr[n], indptr[n + 1]):
+            x_g = data[idx]
+            if x_g == 0.0:
+                continue
+            g = indices[idx]
+            denom = 0.0
+            for k in range(K):
+                v = phi_gk[g, k] * th[k]
+                pt[k] = v
+                denom += v
+            if denom <= 0.0:
+                continue
+            scale = x_g / denom
+            for k in range(K):
+                Z_gt[g, k] += scale * pt[k]
+    return Z_gt
+
+
+@numba.njit(parallel=True, cache=True)
+def _expected_z_gt_csr_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_NK: np.ndarray,
+    n_workers: int,
+) -> np.ndarray:
+    """Parallel CSR ``Z_gt (G, K)`` accumulation using worker-local buffers."""
+    N = indptr.shape[0] - 1
+    G, K = phi_gk.shape
+    W = n_workers if n_workers < N else N
+    if W <= 0:
+        return np.zeros((G, K))
+    partials = np.zeros((W, G, K))
+    for wid in prange(W):
+        local_gt = partials[wid]
+        pt = np.empty(K)
+        for n in range(wid, N, W):
+            th = theta_NK[n]
+            for idx in range(indptr[n], indptr[n + 1]):
+                x_g = data[idx]
+                if x_g == 0.0:
+                    continue
+                g = indices[idx]
+                denom = 0.0
+                for k in range(K):
+                    v = phi_gk[g, k] * th[k]
+                    pt[k] = v
+                    denom += v
+                if denom <= 0.0:
+                    continue
+                scale = x_g / denom
+                for k in range(K):
+                    local_gt[g, k] += scale * pt[k]
+    Z_gt = np.zeros((G, K))
+    for wid in range(W):
+        for g in range(G):
+            for k in range(K):
+                Z_gt[g, k] += partials[wid, g, k]
+    return Z_gt
+
+
+@numba.njit(cache=True)
+def _expected_z_merged_batch_csr_serial_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_NK: np.ndarray,
+    state_order: np.ndarray,
+    type_start: np.ndarray,
+) -> np.ndarray:
+    N = indptr.shape[0] - 1
+    G, K = phi_gk.shape
+    n_types = type_start.shape[0] - 1
+    out = np.empty((N, G, n_types))
+    pt = np.empty(K)
+    for n in range(N):
+        _expected_z_merged_into_csr_nb(
+            indices,
+            data,
+            indptr[n],
+            indptr[n + 1],
+            phi_gk,
+            theta_NK[n],
+            state_order,
+            type_start,
+            out[n],
+            pt,
+        )
+    return out
+
+
+@numba.njit(parallel=True, cache=True)
+def _expected_z_merged_batch_csr_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_NK: np.ndarray,
+    state_order: np.ndarray,
+    type_start: np.ndarray,
+) -> np.ndarray:
+    N = indptr.shape[0] - 1
+    G, K = phi_gk.shape
+    n_types = type_start.shape[0] - 1
+    out = np.empty((N, G, n_types))
+    for n in prange(N):
+        pt = np.empty(K)
+        _expected_z_merged_into_csr_nb(
+            indices,
+            data,
+            indptr[n],
+            indptr[n + 1],
+            phi_gk,
+            theta_NK[n],
+            state_order,
+            type_start,
+            out[n],
+            pt,
+        )
+    return out
+
+
 def expected_z_merged(
     X: np.ndarray,
     phi_gk: np.ndarray,
@@ -231,16 +519,32 @@ def expected_z_merged(
     ``phi_gk`` must already be the (G, K) reference the method allocates
     against (e.g. ``_phi_positive_gk`` for InstaPrism).
     ``theta_NK`` is whatever the method's theta pass returned, which is what
-    makes driving this from ``run_all_theta_only`` exact.
+    makes driving this from ``run_all_theta_only`` exact. Accepts both dense
+    arrays and scipy sparse CSR matrices without densifying sparse inputs.
     """
-    X = np.asarray(X, dtype=np.float64)
     theta_NK = np.asarray(theta_NK, dtype=np.float64)
     order = np.asarray(state_order, dtype=np.int64)
     starts = np.asarray(type_start, dtype=np.int64)
+    csr = as_sorted_csr(X)
+    if csr is not None:
+        data_f64 = np.asarray(csr.data, dtype=np.float64)
+        if n_jobs == 1 or not _parallel_is_safe():
+            serial_csr: np.ndarray = _expected_z_merged_batch_csr_serial_nb(
+                csr.indptr, csr.indices, data_f64, phi_gk, theta_NK, order, starts
+            )
+            return serial_csr
+        set_numba_threads(min(n_jobs, max(1, csr.shape[0])))
+        numba.set_parallel_chunksize(1)
+        out_csr: np.ndarray = _expected_z_merged_batch_csr_nb(
+            csr.indptr, csr.indices, data_f64, phi_gk, theta_NK, order, starts
+        )
+        return out_csr
+
+    X = np.asarray(X, dtype=np.float64)
     if n_jobs == 1 or not _parallel_is_safe():
         serial: np.ndarray = _expected_z_merged_batch_serial_nb(X, phi_gk, theta_NK, order, starts)
         return serial
-    set_numba_threads(min(n_jobs, X.shape[0]))
+    set_numba_threads(min(n_jobs, max(1, X.shape[0])))
     numba.set_parallel_chunksize(1)
     out: np.ndarray = _expected_z_merged_batch_nb(X, phi_gk, theta_NK, order, starts)
     return out
@@ -279,18 +583,117 @@ def _expected_z_stats_batch_nb(
     state_order: np.ndarray,
     type_start: np.ndarray,
     mal_idx: int,
+    n_workers: int,
     Z_ng_mal: np.ndarray,
 ) -> np.ndarray:
+    """Parallel dense ``Z_gt`` reduction using ``W`` worker-local accumulators."""
     N, G = X.shape
+    K = phi_gk.shape[1]
+    n_types = type_start.shape[0] - 1
+    W = n_workers if n_workers < N else N
+    if W <= 0:
+        return np.zeros((G, n_types))
+    partials = np.zeros((W, G, n_types))
+    empty_row = np.empty(0)
+    for wid in prange(W):
+        local_gt = partials[wid]
+        pt = np.empty(K)
+        for n in range(wid, N, W):
+            mal_row = Z_ng_mal[n] if mal_idx >= 0 else empty_row
+            _expected_z_stats_sample_nb(
+                X[n], phi_gk, theta_NK[n], state_order, type_start, mal_idx, local_gt, mal_row, pt
+            )
+    Z_gt = np.zeros((G, n_types))
+    for wid in range(W):
+        for g in range(G):
+            for t in range(n_types):
+                Z_gt[g, t] += partials[wid, g, t]
+    return Z_gt
+
+
+@numba.njit(cache=True)
+def _expected_z_stats_batch_csr_serial_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_NK: np.ndarray,
+    state_order: np.ndarray,
+    type_start: np.ndarray,
+    mal_idx: int,
+    Z_ng_mal: np.ndarray,
+) -> np.ndarray:
+    N = indptr.shape[0] - 1
+    G, K = phi_gk.shape
     n_types = type_start.shape[0] - 1
     Z_gt = np.zeros((G, n_types))
-    for n in prange(N):
-        buf = np.empty((G, n_types))
-        _expected_z_merged_into_nb(X[n], phi_gk, theta_NK[n], state_order, type_start, buf)
-        Z_gt += buf
-        if mal_idx >= 0:
-            for g in range(G):
-                Z_ng_mal[n, g] = buf[g, mal_idx]
+    pt = np.empty(K)
+    empty_row = np.empty(0)
+    for n in range(N):
+        mal_row = Z_ng_mal[n] if mal_idx >= 0 else empty_row
+        _expected_z_stats_sample_csr_nb(
+            indices,
+            data,
+            indptr[n],
+            indptr[n + 1],
+            phi_gk,
+            theta_NK[n],
+            state_order,
+            type_start,
+            mal_idx,
+            Z_gt,
+            mal_row,
+            pt,
+        )
+    return Z_gt
+
+
+@numba.njit(parallel=True, cache=True)
+def _expected_z_stats_batch_csr_nb(
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    data: np.ndarray,
+    phi_gk: np.ndarray,
+    theta_NK: np.ndarray,
+    state_order: np.ndarray,
+    type_start: np.ndarray,
+    mal_idx: int,
+    n_workers: int,
+    Z_ng_mal: np.ndarray,
+) -> np.ndarray:
+    """Parallel CSR ``Z_gt`` reduction using ``W`` worker-local accumulators."""
+    N = indptr.shape[0] - 1
+    G, K = phi_gk.shape
+    n_types = type_start.shape[0] - 1
+    W = n_workers if n_workers < N else N
+    if W <= 0:
+        return np.zeros((G, n_types))
+    partials = np.zeros((W, G, n_types))
+    empty_row = np.empty(0)
+    for wid in prange(W):
+        local_gt = partials[wid]
+        pt = np.empty(K)
+        for n in range(wid, N, W):
+            mal_row = Z_ng_mal[n] if mal_idx >= 0 else empty_row
+            _expected_z_stats_sample_csr_nb(
+                indices,
+                data,
+                indptr[n],
+                indptr[n + 1],
+                phi_gk,
+                theta_NK[n],
+                state_order,
+                type_start,
+                mal_idx,
+                local_gt,
+                mal_row,
+                pt,
+            )
+    Z_gt = np.zeros((G, n_types))
+    for wid in range(W):
+        for g in range(G):
+            for t in range(n_types):
+                Z_gt[g, t] += partials[wid, g, t]
     return Z_gt
 
 
@@ -311,35 +714,61 @@ def expected_z_stats(
     ``Z.sum(axis=0)`` on its first line, and in tumor mode it adds one
     ``Z[:, :, mal_idx]`` slice for the per-sample malignant MLE.
 
-    At the 169-sample GBM reference that is 0.8 MB, or 22.4 MB with a tumor
-    key, against 131 MB for the block itself. The tumor figure cannot go lower:
-    ``RefTumor.psi_mal`` *is* ``(N, G)`` -- ``get_mle_psi_mal`` only
-    row-normalizes that slice -- so it is the same order as an output the
-    pipeline already returns, not overhead.
-
-    Per sample this runs the identical kernel ``expected_z_merged`` does, so
-    the arithmetic is unchanged; only the reduction differs. ``Z_gt`` is
-    accumulated sequentially (per thread, then across threads) where
-    ``Z.sum(axis=0)`` uses NumPy's pairwise summation, so the two agree to
-    floating-point reduction order rather than bitwise -- measured ~1e-16
-    relative, against an M-step that is insensitive at ~1e-8 (Tier 5).
+    Accepts both dense arrays and scipy sparse CSR matrices directly without
+    densifying sparse inputs.
     """
-    X = np.asarray(X, dtype=np.float64)
     theta_NK = np.asarray(theta_NK, dtype=np.float64)
     order = np.asarray(state_order, dtype=np.int64)
     starts = np.asarray(type_start, dtype=np.int64)
     n_types = starts.shape[0] - 1
     if not -1 <= mal_idx < n_types:
         raise ValueError(f"mal_idx must be -1 or a cell-type index below {n_types}, got {mal_idx}")
+    n_samples, n_genes = X.shape
     # Allocated even when unused: Numba needs a concrete array argument, and a
     # (0, 0) placeholder costs nothing.
-    Z_ng_mal = np.empty((X.shape[0], X.shape[1])) if mal_idx >= 0 else np.empty((0, 0))
-    if n_jobs == 1 or not _parallel_is_safe():
-        Z_gt: np.ndarray = _expected_z_stats_batch_serial_nb(
+    Z_ng_mal = np.empty((n_samples, n_genes)) if mal_idx >= 0 else np.empty((0, 0))
+
+    csr = as_sorted_csr(X)
+    if csr is not None:
+        data_f64 = np.asarray(csr.data, dtype=np.float64)
+        if n_jobs == 1 or n_samples <= 1 or not _parallel_is_safe():
+            Z_gt: np.ndarray = _expected_z_stats_batch_csr_serial_nb(
+                csr.indptr,
+                csr.indices,
+                data_f64,
+                phi_gk,
+                theta_NK,
+                order,
+                starts,
+                mal_idx,
+                Z_ng_mal,
+            )
+        else:
+            workers = set_numba_threads(min(n_jobs, n_samples))
+            numba.set_parallel_chunksize(1)
+            Z_gt = _expected_z_stats_batch_csr_nb(
+                csr.indptr,
+                csr.indices,
+                data_f64,
+                phi_gk,
+                theta_NK,
+                order,
+                starts,
+                mal_idx,
+                workers,
+                Z_ng_mal,
+            )
+        return Z_gt, (Z_ng_mal if mal_idx >= 0 else None)
+
+    X = np.asarray(X, dtype=np.float64)
+    if n_jobs == 1 or n_samples <= 1 or not _parallel_is_safe():
+        Z_gt = _expected_z_stats_batch_serial_nb(
             X, phi_gk, theta_NK, order, starts, mal_idx, Z_ng_mal
         )
     else:
-        set_numba_threads(min(n_jobs, X.shape[0]))
+        workers = set_numba_threads(min(n_jobs, n_samples))
         numba.set_parallel_chunksize(1)
-        Z_gt = _expected_z_stats_batch_nb(X, phi_gk, theta_NK, order, starts, mal_idx, Z_ng_mal)
+        Z_gt = _expected_z_stats_batch_nb(
+            X, phi_gk, theta_NK, order, starts, mal_idx, workers, Z_ng_mal
+        )
     return Z_gt, (Z_ng_mal if mal_idx >= 0 else None)

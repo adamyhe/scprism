@@ -233,6 +233,8 @@ class NumpyGibbsBackend:
         X_n: np.ndarray,
         phi: np.ndarray,
         options: InferenceOptions,
+        *,
+        compute_elbo: bool = False,
     ) -> SamplerResult:
         normalized = self.normalize_options(options)
         if self._use_numba:
@@ -241,6 +243,7 @@ class NumpyGibbsBackend:
                 X_2d,
                 phi,
                 n_jobs=1,
+                compute_elbo=compute_elbo,
                 **_numba_kwargs(normalized),  # type: ignore[arg-type]
             )
             return SamplerResult(Z=Z[0], theta=theta[0], theta_cv=theta_cv[0], elbo_constant=elbo)
@@ -277,6 +280,8 @@ class NumpyGibbsBackend:
         options: InferenceOptions,
         theta_fixed: np.ndarray,
         fixed_mask: np.ndarray,
+        *,
+        compute_elbo: bool = False,
     ) -> SamplerResult:
         normalized = self.normalize_options(options)
         if self._use_numba:
@@ -288,11 +293,18 @@ class NumpyGibbsBackend:
                 tf_2d,
                 fixed_mask,
                 n_jobs=1,
+                compute_elbo=compute_elbo,
                 **_numba_kwargs(normalized),  # type: ignore[arg-type]
             )
             return SamplerResult(Z=Z[0], theta=theta[0], theta_cv=theta_cv[0], elbo_constant=elbo)
         return sample_joint_conditional_gibbs(
-            X_n, phi, normalized, theta_fixed, fixed_mask, self._make_rng(normalized, 0)
+            X_n,
+            phi,
+            normalized,
+            theta_fixed,
+            fixed_mask,
+            self._make_rng(normalized, 0),
+            compute_elbo=compute_elbo,
         )
 
     def run_all_joint_conditional(
@@ -304,6 +316,7 @@ class NumpyGibbsBackend:
         fixed_mask: np.ndarray,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         normalized = self.normalize_options(options)
         if self._use_numba:
@@ -312,28 +325,31 @@ class NumpyGibbsBackend:
             Z_parts: list[np.ndarray] = []
             th_parts: list[np.ndarray] = []
             cv_parts: list[np.ndarray] = []
+            elbo_total = 0.0
             for start, end in progress_mod.iter_progress(
                 bounds, enabled=progress, total=len(bounds), desc="conditional Gibbs"
             ):
-                Z_c, th_c, cv_c, _ = run_joint_conditional_numba(
+                Z_c, th_c, cv_c, elbo_c = run_joint_conditional_numba(
                     dense_rows(X, start, end),
                     phi,
                     theta_fixed[start:end],
                     fixed_mask,
                     n_jobs=n_jobs,
                     sample_offset=start,
+                    compute_elbo=compute_elbo,
                     **kw,  # type: ignore[arg-type]
                 )
                 Z_parts.append(Z_c)
                 th_parts.append(th_c)
                 cv_parts.append(cv_c)
+                elbo_total += elbo_c
             if len(Z_parts) == 1:
-                return Z_parts[0], th_parts[0], cv_parts[0], 0.0
+                return Z_parts[0], th_parts[0], cv_parts[0], elbo_total
             return (
                 np.concatenate(Z_parts, axis=0),
                 np.concatenate(th_parts, axis=0),
                 np.concatenate(cv_parts, axis=0),
-                0.0,
+                elbo_total,
             )
 
         def _run_one(n: int) -> SamplerResult:
@@ -344,6 +360,7 @@ class NumpyGibbsBackend:
                 theta_fixed[n],
                 fixed_mask,
                 self._make_rng(normalized, n),
+                compute_elbo=compute_elbo,
             )
 
         results: list[SamplerResult] = Parallel(n_jobs=n_jobs, backend="loky")(
@@ -371,6 +388,7 @@ class NumpyGibbsBackend:
         fixed_mask: np.ndarray,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Conditional Gibbs returning reduced ``Z_gt`` ``(G, K)`` without ``(N, G, K)``."""
         normalized = self.normalize_options(options)
@@ -383,6 +401,7 @@ class NumpyGibbsBackend:
                 fixed_mask,
                 n_jobs=n_jobs,
                 progress=progress,
+                compute_elbo=compute_elbo,
             )
             return Z.sum(axis=0), theta, theta_cv, elbo
         kw = _numba_kwargs(normalized)
@@ -390,29 +409,32 @@ class NumpyGibbsBackend:
         Z_gt_acc: np.ndarray | None = None
         th_parts: list[np.ndarray] = []
         cv_parts: list[np.ndarray] = []
+        elbo_total = 0.0
         for start, end in progress_mod.iter_progress(
             bounds, enabled=progress, total=len(bounds), desc="conditional Gibbs"
         ):
-            Z_gt_c, th_c, cv_c, _ = run_joint_conditional_stats_numba(
+            Z_gt_c, th_c, cv_c, elbo_c = run_joint_conditional_stats_numba(
                 dense_rows(X, start, end),
                 phi,
                 theta_fixed[start:end],
                 fixed_mask,
                 n_jobs=n_jobs,
                 sample_offset=start,
+                compute_elbo=compute_elbo,
                 **kw,  # type: ignore[arg-type]
             )
             Z_gt_acc = Z_gt_c if Z_gt_acc is None else Z_gt_acc + Z_gt_c
             th_parts.append(th_c)
             cv_parts.append(cv_c)
+            elbo_total += elbo_c
         assert Z_gt_acc is not None
         if len(th_parts) == 1:
-            return Z_gt_acc, th_parts[0], cv_parts[0], 0.0
+            return Z_gt_acc, th_parts[0], cv_parts[0], elbo_total
         return (
             Z_gt_acc,
             np.concatenate(th_parts, axis=0),
             np.concatenate(cv_parts, axis=0),
-            0.0,
+            elbo_total,
         )
 
     def run_all_joint(
@@ -422,6 +444,7 @@ class NumpyGibbsBackend:
         options: InferenceOptions,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         normalized = self.normalize_options(options)
         if self._use_numba:
@@ -430,26 +453,29 @@ class NumpyGibbsBackend:
             Z_parts: list[np.ndarray] = []
             th_parts: list[np.ndarray] = []
             cv_parts: list[np.ndarray] = []
+            elbo_total = 0.0
             for start, end in progress_mod.iter_progress(
                 bounds, enabled=progress, total=len(bounds), desc="Gibbs samples"
             ):
-                Z_c, th_c, cv_c, _ = run_joint_numba(
+                Z_c, th_c, cv_c, elbo_c = run_joint_numba(
                     dense_rows(X, start, end),
                     phi,
                     n_jobs=n_jobs,
                     sample_offset=start,
+                    compute_elbo=compute_elbo,
                     **kw,  # type: ignore[arg-type]
                 )
                 Z_parts.append(Z_c)
                 th_parts.append(th_c)
                 cv_parts.append(cv_c)
+                elbo_total += elbo_c
             if len(Z_parts) == 1:
-                return Z_parts[0], th_parts[0], cv_parts[0], 0.0
+                return Z_parts[0], th_parts[0], cv_parts[0], elbo_total
             return (
                 np.concatenate(Z_parts, axis=0),
                 np.concatenate(th_parts, axis=0),
                 np.concatenate(cv_parts, axis=0),
-                0.0,
+                elbo_total,
             )
 
         N = X.shape[0]
@@ -482,6 +508,7 @@ class NumpyGibbsBackend:
         n_types: int,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Joint Gibbs accumulating cell-type ``Z`` ``(N, G, n_types)`` directly."""
         if not self._use_numba:
@@ -494,28 +521,31 @@ class NumpyGibbsBackend:
         Z_parts: list[np.ndarray] = []
         th_parts: list[np.ndarray] = []
         cv_parts: list[np.ndarray] = []
+        elbo_total = 0.0
         for start, end in progress_mod.iter_progress(
             bounds, enabled=progress, total=len(bounds), desc="Gibbs samples"
         ):
-            Z_c, th_c, cv_c, _ = run_joint_merged_numba(
+            Z_c, th_c, cv_c, elbo_c = run_joint_merged_numba(
                 dense_rows(X, start, end),
                 phi,
                 state_to_type,
                 n_types,
                 n_jobs=n_jobs,
                 sample_offset=start,
+                compute_elbo=compute_elbo,
                 **kw,  # type: ignore[arg-type]
             )
             Z_parts.append(Z_c)
             th_parts.append(th_c)
             cv_parts.append(cv_c)
+            elbo_total += elbo_c
         if len(Z_parts) == 1:
-            return Z_parts[0], th_parts[0], cv_parts[0], 0.0
+            return Z_parts[0], th_parts[0], cv_parts[0], elbo_total
         return (
             np.concatenate(Z_parts, axis=0),
             np.concatenate(th_parts, axis=0),
             np.concatenate(cv_parts, axis=0),
-            0.0,
+            elbo_total,
         )
 
     def run_all_theta_only(
