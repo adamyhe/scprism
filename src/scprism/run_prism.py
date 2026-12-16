@@ -447,10 +447,9 @@ def _expected_z_stats(
         )
 
     from .sampler._allocation import expected_z_stats
-    from .sampler.protocol import ensure_dense
 
     return expected_z_stats(
-        ensure_dense(X),
+        X,
         phi_gk,
         theta_NK,
         state_order,
