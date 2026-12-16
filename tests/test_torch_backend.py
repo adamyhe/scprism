@@ -310,6 +310,124 @@ class TestRunAllJoint:
         _, theta_NK, _, _ = _cpu_backend().run_all_joint(X, phi, ctrl)
         np.testing.assert_allclose(theta_NK.sum(axis=1), np.ones(5), atol=1e-12)
 
+    @pytest.mark.parametrize("allocation_sampler", ["exact", "poisson"])
+    def test_run_all_joint_merged_cpu_matches_unmerged(self, allocation_sampler):
+        """Non-Triton TorchGibbsBackend supports run_all_joint_merged directly."""
+        rng = np.random.default_rng(701)
+        N, K, G = 5, 6, 40
+        phi, X, _ = _make_batch(rng, N=N, K=K, G=G)
+        s2t = np.array([0, 2, 0, 1, 2, 1], dtype=np.int32)
+        n_types = 3
+        ctrl = dict(
+            chain_length=80,
+            burn_in=40,
+            thinning=2,
+            seed=701,
+            allocation_sampler=allocation_sampler,
+        )
+        backend = _cpu_backend()
+        assert backend.supports_merged_joint is True
+
+        Z_full, th_full, cv_full, _ = backend.run_all_joint(X, phi, ctrl)
+        Z_merged, th_merged, cv_merged, _ = backend.run_all_joint_merged(
+            X, phi, ctrl, s2t, n_types=n_types
+        )
+
+        expected = np.zeros((N, G, n_types), dtype=np.float64)
+        for k, t in enumerate(s2t):
+            expected[:, :, t] += Z_full[:, :, k]
+
+        assert Z_merged.shape == (N, G, n_types)
+        np.testing.assert_allclose(Z_merged, expected, rtol=1e-12, atol=1e-12)
+        np.testing.assert_array_equal(th_merged, th_full)
+        np.testing.assert_array_equal(cv_merged, cv_full)
+
+    def test_run_all_joint_merged_cpu_chunked_conserves_counts(self):
+        rng = np.random.default_rng(702)
+        N, K, G = 7, 5, 30
+        phi, X, _ = _make_batch(rng, N=N, K=K, G=G)
+        s2t = np.array([0, 0, 1, 1, 2], dtype=np.int32)
+        ctrl = dict(chain_length=60, burn_in=30, thinning=2, seed=702, chunk_size=3)
+        Z_m, th_m, cv_m, _ = _cpu_backend().run_all_joint_merged(X, phi, ctrl, s2t, n_types=3)
+        assert Z_m.shape == (N, G, 3)
+        np.testing.assert_allclose(Z_m.sum(axis=2), X, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(th_m.sum(axis=1), 1.0, atol=1e-12)
+        assert np.all(np.isfinite(cv_m))
+
+    @cuda_only
+    @pytest.mark.parametrize("allocation_sampler", ["exact", "poisson"])
+    def test_run_all_joint_merged_cuda_non_triton_matches_unmerged(self, allocation_sampler):
+        rng = np.random.default_rng(703)
+        N, K, G = 6, 6, 64
+        phi, X, _ = _make_batch(rng, N=N, K=K, G=G)
+        s2t = np.array([0, 1, 0, 2, 1, 2], dtype=np.int32)
+        ctrl = dict(
+            chain_length=80,
+            burn_in=40,
+            thinning=2,
+            seed=703,
+            allocation_sampler=allocation_sampler,
+        )
+        backend = TorchGibbsBackend(device="cuda", dtype=torch.float32, use_triton=False)
+        assert backend.uses_triton is False
+        assert backend.supports_merged_joint is True
+
+        Z_full, th_full, cv_full, _ = backend.run_all_joint(X, phi, ctrl)
+        Z_merged, th_merged, cv_merged, _ = backend.run_all_joint_merged(
+            X, phi, ctrl, s2t, n_types=3
+        )
+        expected = np.zeros((N, G, 3), dtype=np.float64)
+        for k, t in enumerate(s2t):
+            expected[:, :, t] += Z_full[:, :, k]
+        np.testing.assert_allclose(Z_merged, expected, rtol=1e-5, atol=1e-4)
+        np.testing.assert_allclose(th_merged, th_full, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(cv_merged, cv_full, rtol=1e-6, atol=1e-6)
+
+    def test_run_prism_torch_cpu_uses_merged_joint(self, monkeypatch):
+        from scprism.run_prism import run_prism
+        from scprism.types import Prism, RefPhi
+
+        rng = np.random.default_rng(704)
+        G = 24
+        state_names = ("s0", "s1", "s2", "s3")
+        map_ = {"t0": ("s0", "s1"), "t1": ("s2", "s3")}
+        phi_cs = rng.dirichlet(np.ones(G), size=4)
+        phi_ct = rng.dirichlet(np.ones(G), size=2)
+        X = rng.poisson(100, size=(3, G)).astype(np.float64)
+        genes = tuple(f"g{i}" for i in range(G))
+        prism = Prism(
+            phi_cell_state=RefPhi(phi_cs, state_names, genes, 1e-8),
+            phi_cell_type=RefPhi(phi_ct, ("t0", "t1"), genes, 1e-8),
+            map=map_,
+            key=None,
+            mixture=X,
+            sample_names=("n0", "n1", "n2"),
+        )
+        calls: list[str] = []
+        orig_merged = TorchGibbsBackend.run_all_joint_merged
+
+        def _spy(self, *args, **kwargs):
+            calls.append("merged")
+            return orig_merged(self, *args, **kwargs)
+
+        def _forbid(self, *args, **kwargs):
+            raise AssertionError("run_all_joint should not be called when keep_cell_state_z=False")
+
+        monkeypatch.setattr(TorchGibbsBackend, "run_all_joint_merged", _spy)
+        monkeypatch.setattr(TorchGibbsBackend, "run_all_joint", _forbid)
+
+        res = run_prism(
+            prism,
+            method="bayesprism",
+            backend="torch_cpu",
+            update_gibbs=False,
+            inference_options=dict(chain_length=20, burn_in=10, thinning=2, seed=704),
+        )
+        assert calls == ["merged"]
+        assert res.posterior_initial_cell_state.Z is None
+        assert res.posterior_initial_cell_type.Z is not None
+        assert res.posterior_initial_cell_type.Z.shape == (3, G, 2)
+
 
 # ---------------------------------------------------------------------------
 # conditional embedding E-step

@@ -462,17 +462,36 @@ if _TORCH_AVAILABLE:
         alpha: float,
         use_poisson: bool,
         use_triton: bool = False,
+        state_to_type: "torch.Tensor | None" = None,
+        n_types: int = 0,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
         """Joint Gibbs (Z + theta) for all N samples in one batched pass.
 
-        ``use_triton=True`` routes the exact-multinomial path through the
-        fused kernel in ``triton_gibbs`` (same distribution, different RNG
-        stream); the Poisson path ignores it. The caller is responsible for
-        having checked ``triton_kernels_supported`` and float32.
+        ``use_triton=True`` routes the exact-multinomial and Poisson paths
+        through the fused kernels in ``triton_gibbs`` (same distribution,
+        different RNG stream). The caller is responsible for having checked
+        ``triton_kernels_supported`` and float32.
 
-        Returns (Z_mean: (N,G,K), theta_mean: (N,K), theta_cv: (N,K)).
+        When ``state_to_type`` and ``n_types`` are supplied, retained draws are
+        collapsed on device into ``Z_sum`` of shape ``(N, G, n_types)`` rather
+        than accumulating ``(N, G, K)``, shrinking both VRAM and host memory by
+        ``K / n_types``.
+
+        Returns (Z_mean: (N,G,K) or (N,G,n_types), theta_mean: (N,K), theta_cv: (N,K)).
         """
         if use_triton:
+            if state_to_type is not None:
+                return _gibbs_joint_merged_batch_triton(
+                    X,
+                    phi,
+                    state_to_type,
+                    n_types,
+                    chain_length,
+                    burn_in,
+                    thinning,
+                    alpha,
+                    use_poisson=use_poisson,
+                )
             return _gibbs_joint_batch_triton(
                 X, phi, chain_length, burn_in, thinning, alpha, use_poisson=use_poisson
             )
@@ -480,12 +499,31 @@ if _TORCH_AVAILABLE:
         K = phi.shape[0]
         device, dtype = X.device, X.dtype
         sum_dtype = torch.float64
+        merge_types = state_to_type is not None
+        out_k = int(n_types) if merge_types else K
 
         theta = torch.full((N, K), 1.0 / K, device=device, dtype=dtype)
-        Z_sum = torch.zeros(N, G, K, device=device, dtype=sum_dtype)
+        Z_sum = torch.zeros(N, G, out_k, device=device, dtype=sum_dtype)
         theta_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
         theta2_sum = torch.zeros(N, K, device=device, dtype=sum_dtype)
         n_retained = 0
+
+        s2t_long: "torch.Tensor | None" = None
+        merge_mat: "torch.Tensor | None" = None
+        Z_merged_tmp: "torch.Tensor | None" = None
+        if merge_types:
+            assert state_to_type is not None
+            s2t_long = state_to_type.to(device=device, dtype=torch.long)
+            Z_merged_tmp = torch.empty(N, G, out_k, device=device, dtype=dtype)
+            # Indicator GEMM is ~3.3x faster than atomic index_add_ on dim=2;
+            # skip only if TF32 is enabled on fp32 CUDA so counts stay exact.
+            if not (
+                device.type == "cuda"
+                and dtype == torch.float32
+                and bool(torch.backends.cuda.matmul.allow_tf32)
+            ):
+                merge_mat = torch.zeros(K, out_k, device=device, dtype=dtype)
+                merge_mat[torch.arange(K, device=device), s2t_long] = 1.0
 
         phi_T = phi.T  # (G, K) — reused every iteration
         if use_poisson:
@@ -527,15 +565,29 @@ if _TORCH_AVAILABLE:
                 _gibbs_joint_iteration(phi_T, X, alpha, theta, Z_n, remaining, p_rem)
 
             if i >= burn_in and (i - burn_in) % thinning == 0:
-                # NOT ``Z_sum += Z_n.to(sum_dtype)``: that materialized a full
-                # ``(N, G, K)`` float64 copy of ``Z_n`` on every retained
-                # iteration -- 1.59 GB at the GBM cell-state shape (N=169,
-                # G=16,145, K=73), the single largest allocation in the call and
-                # the reason measured peak VRAM ran ~1.5x over
-                # ``bytes_per_sample``'s estimate. ``add_`` promotes
-                # float32 -> float64 inside the kernel, so the accumulation is
-                # still exact in fp64 with no temporary.
-                Z_sum.add_(Z_n)
+                if merge_types:
+                    assert Z_n is not None and Z_merged_tmp is not None
+                    if merge_mat is not None:
+                        torch.matmul(
+                            Z_n.reshape(-1, K),
+                            merge_mat,
+                            out=Z_merged_tmp.reshape(-1, out_k),
+                        )
+                    else:
+                        assert s2t_long is not None
+                        Z_merged_tmp.zero_()
+                        Z_merged_tmp.index_add_(2, s2t_long, Z_n)
+                    Z_sum.add_(Z_merged_tmp)
+                else:
+                    # NOT ``Z_sum += Z_n.to(sum_dtype)``: that materialized a full
+                    # ``(N, G, K)`` float64 copy of ``Z_n`` on every retained
+                    # iteration -- 1.59 GB at the GBM cell-state shape (N=169,
+                    # G=16,145, K=73), the single largest allocation in the call and
+                    # the reason measured peak VRAM ran ~1.5x over
+                    # ``bytes_per_sample``'s estimate. ``add_`` promotes
+                    # float32 -> float64 inside the kernel, so the accumulation is
+                    # still exact in fp64 with no temporary.
+                    Z_sum.add_(Z_n)
                 theta_sum += theta.to(sum_dtype)
                 theta2_sum += (theta**2).to(sum_dtype)
                 n_retained += 1
@@ -553,7 +605,7 @@ if _TORCH_AVAILABLE:
         # predicts, so the estimate was right and only this tail overshot it.
         # Dropping the per-iteration buffers first and dividing in place keeps
         # the tail (fp64 accumulator + cast result) below the loop's own peak.
-        del Z_n, remaining, p_rem
+        del Z_n, remaining, p_rem, Z_merged_tmp, merge_mat
         Z_sum.div_(n_retained)
         Z_mean = Z_sum.to(dtype)
         del Z_sum

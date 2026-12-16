@@ -316,7 +316,7 @@ class TorchGibbsBackend:
     @property
     def supports_merged_joint(self) -> bool:
         """Whether ``run_all_joint_merged`` is active on this backend."""
-        return self._use_triton
+        return True
 
     def _to(self, arr: np.ndarray) -> "torch.Tensor":
         return _stage_to_device(self._pinned_cache, arr, self.device, self.dtype)
@@ -504,45 +504,63 @@ class TorchGibbsBackend:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Joint Gibbs accumulating cell-type ``Z`` ``(N, G, T)`` directly.
 
-        When the fused Triton exact kernel is active, each draw maps straight
-        into ``Z_sum`` of shape ``(N, G, n_types)`` so the 12x larger
-        ``(N, G, K_state)`` block never exists in VRAM or host RAM.
+        Both the fused Triton path and the eager/compiled PyTorch path collapse
+        retained draws on device into ``Z_sum`` of shape ``(chunk, G, n_types)``
+        so the ``K_state / n_types``-larger ``(N, G, K_state)`` block never
+        exists in host RAM (or in VRAM's fp64 accumulator).
         """
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
-        if not self._use_triton:
-            raise RuntimeError(
-                "run_all_joint_merged is only supported on the fused Triton Gibbs path"
-            )
         self._seed(control)
         N = X.shape[0]
-        _, G = phi.shape
+        K, G = phi.shape
         phi_t = self._to(phi)
         s2t_t = torch.as_tensor(state_to_type, dtype=torch.int32, device=self.device)
         itemsize = torch.finfo(self.dtype).bits // 8
-        bytes_per_sample = 8.0 * float(n_types) * G + 2.0 * G * itemsize
+        if self._use_triton:
+            bytes_per_sample = 8.0 * float(n_types) * G + 2.0 * G * itemsize
+        else:
+            bytes_per_sample = (
+                2.0 * K * G * itemsize
+                + 8.0 * float(n_types) * G
+                + float(n_types) * G * itemsize
+            )
         chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
 
         Z_out = np.empty((N, G, n_types), dtype=np.float64)
-        K = phi.shape[0]
         theta_out = np.empty((N, K), dtype=np.float64)
         cv_out = np.empty((N, K), dtype=np.float64)
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
-            Z_ntg, theta_NK, theta_cv_NK = _gibbs_joint_merged_batch_triton(
-                X_t,
-                phi_t,
-                s2t_t,
-                n_types,
-                control.chain_length,
-                control.burn_in,
-                control.thinning,
-                control.alpha,
-                use_poisson=(allocation_sampler == "poisson"),
-                return_ntg_fp64=True,
-            )
-            _copy_ntg_to_ngk(Z_ntg, Z_out, start)
-            del Z_ntg
+            if self._use_triton:
+                Z_ntg, theta_NK, theta_cv_NK = _gibbs_joint_merged_batch_triton(
+                    X_t,
+                    phi_t,
+                    s2t_t,
+                    n_types,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    use_poisson=(allocation_sampler == "poisson"),
+                    return_ntg_fp64=True,
+                )
+                _copy_ntg_to_ngk(Z_ntg, Z_out, start)
+                del Z_ntg
+            else:
+                Z_c, theta_NK, theta_cv_NK = self._joint_fn(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    allocation_sampler == "poisson",
+                    state_to_type=s2t_t,
+                    n_types=n_types,
+                )
+                Z_out[start:end] = Z_c.cpu().numpy()
+                del Z_c
             theta_out[start:end] = theta_NK.cpu().numpy()
             cv_out[start:end] = theta_cv_NK.cpu().numpy()
         return Z_out, theta_out, cv_out, 0.0
