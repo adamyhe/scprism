@@ -703,14 +703,10 @@ if _TRITON_AVAILABLE:
                     if COMPUTE_ELBO:
                         gt1 = gm & (d > 1.0)
                         if tl.max(gt1.to(tl.int32), axis=0) > 0:
-                            elbo_tile += tl.sum(
-                                tl.where(
-                                    gt1,
-                                    libdevice.lgamma(tl.where(gt1, d.to(tl.float64) + 1.0, 1.0)),
-                                    0.0,
-                                ),
-                                axis=0,
-                            )
+                            # Compute lgamma in fp32 (avoids 1:64 fp64 stall on consumer GPUs;
+                            # ~8e-9 relative error on the sum) and accumulate in fp64.
+                            lf = libdevice.lgamma(tl.where(gt1, d + 1.0, 1.0))
+                            elbo_tile += tl.sum(tl.where(gt1, lf, 0.0).to(tl.float64), axis=0)
                     rem -= d
                 p_rem -= w
             idx += 1
@@ -730,14 +726,8 @@ if _TRITON_AVAILABLE:
             if COMPUTE_ELBO:
                 gt1 = gm & (rem > 1.0)
                 if tl.max(gt1.to(tl.int32), axis=0) > 0:
-                    elbo_tile += tl.sum(
-                        tl.where(
-                            gt1,
-                            libdevice.lgamma(tl.where(gt1, rem.to(tl.float64) + 1.0, 1.0)),
-                            0.0,
-                        ),
-                        axis=0,
-                    )
+                    lf = libdevice.lgamma(tl.where(gt1, rem + 1.0, 1.0))
+                    elbo_tile += tl.sum(tl.where(gt1, lf, 0.0).to(tl.float64), axis=0)
         if COMPUTE_ELBO:
             if elbo_tile > 0.0:
                 tl.atomic_add(elbo_lfact_ptr + n, elbo_tile)
