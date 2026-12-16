@@ -116,42 +116,41 @@ if _TRITON_AVAILABLE:
         use_inv = (np_prod < 10.0) & (~trivial)
         pp = tl.where(trivial, 0.25, pp)  # keep masked lanes' math finite
 
-        # Inversion: count geometric waiting times until they exceed n.
-        # Consume all 4 uniforms from each Philox-4x32 call before refilling.
+        # Zero-squeeze + BINV (Kachitvichyanukul & Schmeiser 1988) in
+        # complementary survival form: P(X >= 1) = 1 - exp(n * log1p(-pp)) <= n*pp.
+        # Lanes with u >= n*pp exit before any transcendental op; survivors
+        # invert the PMF recurrence with a single Philox uniform and no log/exp
+        # inside the loop (k=1 peeled without division).
         num = tl.zeros_like(n)
         if tl.max(use_inv.to(tl.int32), axis=0) > 0:
-            logq = libdevice.log1p(-pp)
-            geom_sum = tl.zeros_like(n)
-            active = use_inv
-            rnd = 0
-            while tl.max(active.to(tl.int32), axis=0) > 0:
-                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs, n_rounds=_PHILOX_ROUNDS)
-                rnd += 1
-                wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u0), logq)), 1.0)
-                geom_sum = tl.where(active, geom_sum + wait, geom_sum)
-                done = active & (geom_sum > n)
-                num = tl.where(active & ~done, num + 1.0, num)
-                active = active & ~done
+            u = tl.rand(key, offs, n_rounds=_PHILOX_ROUNDS)
+            active = use_inv & (u < np_prod)
+            if tl.max(active.to(tl.int32), axis=0) > 0:
+                x = n * libdevice.log1p(-pp)
+                pk = libdevice.exp(x)
+                p_gt0 = tl.where(
+                    x > -1e-2,
+                    -x * (1.0 + x * (0.5 + x * (1.0 / 6.0))),
+                    1.0 - pk,
+                )
+                active = active & (u < p_gt0)
                 if tl.max(active.to(tl.int32), axis=0) > 0:
-                    wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u1), logq)), 1.0)
-                    geom_sum = tl.where(active, geom_sum + wait, geom_sum)
-                    done = active & (geom_sum > n)
-                    num = tl.where(active & ~done, num + 1.0, num)
-                    active = active & ~done
-                    if tl.max(active.to(tl.int32), axis=0) > 0:
-                        wait = tl.maximum(tl.ceil(tl.div_rn(libdevice.log(1.0 - u2), logq)), 1.0)
-                        geom_sum = tl.where(active, geom_sum + wait, geom_sum)
-                        done = active & (geom_sum > n)
-                        num = tl.where(active & ~done, num + 1.0, num)
-                        active = active & ~done
-                        if tl.max(active.to(tl.int32), axis=0) > 0:
-                            wait = tl.maximum(
-                                tl.ceil(tl.div_rn(libdevice.log(1.0 - u3), logq)), 1.0
-                            )
-                            geom_sum = tl.where(active, geom_sum + wait, geom_sum)
-                            done = active & (geom_sum > n)
-                            num = tl.where(active & ~done, num + 1.0, num)
-                            active = active & ~done
+                    r = tl.div_rn(pp, 1.0 - pp)
+                    # Peel k = 1 (most common non-zero outcome; avoids division).
+                    pk = pk * (n * r)
+                    done = active & ((u < pk) | (n <= 1.0))
+                    num = tl.where(done, 1.0, num)
+                    u = tl.where(active & (~done), u - pk, u)
+                    active = active & (~done)
+                    kk = 2.0
+                    while tl.max(active.to(tl.int32), axis=0) > 0:
+                        inv_kk = tl.div_rn(1.0, kk)
+                        pk = pk * ((n - kk + 1.0) * r * inv_kk)
+                        done = active & ((u < pk) | (kk >= n) | (kk >= 110.0))
+                        num = tl.where(done, kk, num)
+                        u = tl.where(active & (~done), u - pk, u)
+                        active = active & (~done)
+                        kk += 1.0
 
         # BTRS (Hormann 1993), exactly as ATen writes it, with loop-invariant
         # constants hoisted and the slow log/Stirling path skipped when all
@@ -228,7 +227,7 @@ if _TRITON_AVAILABLE:
 
     @triton.jit
     def _poisson(lam, key, offs):
-        """Per-lane Poisson(lam): Knuth for ``lam < 10``, PTRS (Hormann 1993) for ``lam >= 10``.
+        """Per-lane Poisson(lam): zero-squeezed CDF inversion for ``lam < 10``, PTRS (Hormann 1993) for ``lam >= 10``.
 
         Mirrors ATen's ``sample_poisson`` in pure float32 (no fp64 ``lgamma``,
         which stalls consumer GPUs). The PTRS slow-path log-PMF
@@ -239,38 +238,38 @@ if _TRITON_AVAILABLE:
         ``|t| < 0.15`` so accuracy stays < 1e-4 up to ``lam = 1e7``.
         """
         lam = lam.to(tl.float32)
-        use_knuth = (lam > 0.0) & (lam < 10.0)
+        use_inv = (lam > 0.0) & (lam < 10.0)
         use_ptrs = lam >= 10.0
         lam_safe = tl.where(lam > 0.0, lam, 1.0)
 
         k_small = tl.zeros_like(lam)
-        if tl.max(use_knuth.to(tl.int32), axis=0) > 0:
-            L = libdevice.exp(-lam_safe)
-            prod = tl.full(lam.shape, 1.0, tl.float32)
-            active = use_knuth
-            rnd = 0
-            while tl.max(active.to(tl.int32), axis=0) > 0:
-                u0, u1, u2, u3 = tl.rand4x(key + rnd, offs, n_rounds=_PHILOX_ROUNDS)
-                rnd += 1
-                prod = tl.where(active, prod * (1.0 - u0), prod)
-                still = active & (prod > L)
-                k_small = tl.where(still, k_small + 1.0, k_small)
-                active = still
+        if tl.max(use_inv.to(tl.int32), axis=0) > 0:
+            u = tl.rand(key, offs, n_rounds=_PHILOX_ROUNDS)
+            active = use_inv & (u < lam)
+            if tl.max(active.to(tl.int32), axis=0) > 0:
+                pk = libdevice.exp(-lam_safe)
+                p_gt0 = tl.where(
+                    lam_safe < 1e-2,
+                    lam_safe * (1.0 - lam_safe * (0.5 - lam_safe * (1.0 / 6.0))),
+                    1.0 - pk,
+                )
+                active = active & (u < p_gt0)
                 if tl.max(active.to(tl.int32), axis=0) > 0:
-                    prod = tl.where(active, prod * (1.0 - u1), prod)
-                    still = active & (prod > L)
-                    k_small = tl.where(still, k_small + 1.0, k_small)
-                    active = still
-                    if tl.max(active.to(tl.int32), axis=0) > 0:
-                        prod = tl.where(active, prod * (1.0 - u2), prod)
-                        still = active & (prod > L)
-                        k_small = tl.where(still, k_small + 1.0, k_small)
-                        active = still
-                        if tl.max(active.to(tl.int32), axis=0) > 0:
-                            prod = tl.where(active, prod * (1.0 - u3), prod)
-                            still = active & (prod > L)
-                            k_small = tl.where(still, k_small + 1.0, k_small)
-                            active = still
+                    # Peel k = 1 (avoids division).
+                    pk = pk * lam_safe
+                    done = active & (u < pk)
+                    k_small = tl.where(done, 1.0, k_small)
+                    u = tl.where(active & (~done), u - pk, u)
+                    active = active & (~done)
+                    kk = 2.0
+                    while tl.max(active.to(tl.int32), axis=0) > 0:
+                        inv_kk = tl.div_rn(1.0, kk)
+                        pk = pk * (lam_safe * inv_kk)
+                        done = active & ((u < pk) | (kk >= 110.0))
+                        k_small = tl.where(done, kk, k_small)
+                        u = tl.where(active & (~done), u - pk, u)
+                        active = active & (~done)
+                        kk += 1.0
 
         k_large = tl.zeros_like(lam)
         if tl.max(use_ptrs.to(tl.int32), axis=0) > 0:
@@ -359,7 +358,7 @@ if _TRITON_AVAILABLE:
                     k_large = tl.where(acc, k, k_large)
                     active = active & ~acc
 
-        return tl.where(use_knuth, k_small, tl.where(use_ptrs, k_large, 0.0))
+        return tl.where(use_inv, k_small, tl.where(use_ptrs, k_large, 0.0))
 
     @triton.jit
     def _gamma_f64(a, key, offs):
