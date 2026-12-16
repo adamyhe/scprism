@@ -7,8 +7,11 @@ helpers here share validation and batching logic across backend implementations.
 
 from __future__ import annotations
 
+import inspect
+
 import numpy as np
 from joblib import Parallel, delayed
+from scipy.special import gammaln
 
 from .. import progress as progress_mod
 from .protocol import InferenceOptions, SamplerResult
@@ -68,6 +71,8 @@ def sample_joint_conditional_gibbs(
     theta_fixed: np.ndarray,
     fixed_mask: np.ndarray,
     rng: np.random.Generator,
+    *,
+    compute_elbo: bool = False,
 ) -> SamplerResult:
     """Conditional Gibbs sampler with fixed theta entries.
 
@@ -93,6 +98,8 @@ def sample_joint_conditional_gibbs(
     Z_sum = np.zeros((G, K), dtype=np.float64)
     theta_sum = np.zeros(K, dtype=np.float64)
     theta2_sum = np.zeros(K, dtype=np.float64)
+    elbo = 0.0
+    alpha = float(options["alpha"])
 
     for i in range(max_iter):
         # Allocation probabilities include fixed and free components; only the
@@ -129,6 +136,15 @@ def sample_joint_conditional_gibbs(
             Z_sum += Z_n
             theta_sum += theta_i
             theta2_sum += theta_i**2
+            if compute_elbo and allocation_sampler == "exact":
+                Z_nk = Z_n.sum(axis=0)
+                pos = theta_i > 0.0
+                lth = np.log(theta_i[pos])
+                elbo += (
+                    -float(gammaln(Z_n + 1.0).sum())
+                    + float((Z_nk[pos] * lth).sum())
+                    + float(((alpha - 1.0) * lth).sum())
+                )
 
     theta_mean = theta_sum / n_retained
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -139,8 +155,19 @@ def sample_joint_conditional_gibbs(
         Z=Z_sum / n_retained,
         theta=theta_mean,
         theta_cv=theta_cv,
-        elbo_constant=0.0,
+        elbo_constant=(elbo / n_retained) if (compute_elbo and allocation_sampler == "exact") else 0.0,
     )
+
+
+def _accepts_kwarg(fn: object, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name:
+            return True
+    return False
 
 
 def run_all_joint_conditional(
@@ -152,10 +179,22 @@ def run_all_joint_conditional(
     backend: object,
     n_jobs: int = 1,
     progress: bool = False,
+    compute_elbo: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """Run an object's ``sample_joint_conditional`` over all samples."""
     batch = getattr(backend, "run_all_joint_conditional", None)
     if batch is not None:
+        if compute_elbo and _accepts_kwarg(batch, "compute_elbo"):
+            return batch(
+                X,
+                phi,
+                options,
+                theta_fixed,
+                fixed_mask,
+                n_jobs=n_jobs,
+                progress=progress,
+                compute_elbo=True,
+            )
         return batch(
             X,
             phi,
@@ -171,8 +210,13 @@ def run_all_joint_conditional(
         )
     X = np.asarray(X, dtype=np.float64)
     theta_fixed = np.asarray(theta_fixed, dtype=np.float64)
+    pass_elbo = compute_elbo and _accepts_kwarg(backend.sample_joint_conditional, "compute_elbo")  # type: ignore[attr-defined]
 
     def _run_one(n: int) -> SamplerResult:
+        if pass_elbo:
+            return backend.sample_joint_conditional(  # type: ignore[attr-defined]
+                X[n], phi, options, theta_fixed[n], fixed_mask, compute_elbo=True
+            )
         return backend.sample_joint_conditional(  # type: ignore[attr-defined]
             X[n], phi, options, theta_fixed[n], fixed_mask
         )

@@ -447,6 +447,8 @@ if _TRITON_AVAILABLE:
         order_ptr,
         fixed_mask_ptr,
         tau_ptr,
+        elbo_lfact_ptr,
+        elbo_sum_ptr,
         K,
         K_free,
         alpha,
@@ -454,6 +456,7 @@ if _TRITON_AVAILABLE:
         RETAIN: tl.constexpr,
         WRITE_ORDER: tl.constexpr,
         CONDITIONAL: tl.constexpr,
+        COMPUTE_ELBO: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
         """Fused Gibbs theta step: zero Z_nk, draw Dirichlet, retain moments, argsort."""
@@ -497,6 +500,22 @@ if _TRITON_AVAILABLE:
             old_s2 = tl.load(th2_sum_ptr + off, mask=km, other=0.0)
             tl.store(th_sum_ptr + off, old_s + th_ret, mask=km)
             tl.store(th2_sum_ptr + off, old_s2 + th_ret * th_ret, mask=km)
+            if COMPUTE_ELBO:
+                lf = tl.load(elbo_lfact_ptr + n).to(tl.float64)
+                tl.store(elbo_lfact_ptr + n, 0.0)
+                if CONDITIONAL:
+                    pos = km & (th64 > 0.0)
+                    lth = tl.where(pos, libdevice.log(tl.where(pos, th64, 1.0)), 0.0)
+                    step_elbo = -lf + tl.sum(tl.where(pos, (z + (alpha - 1.0)) * lth, 0.0), axis=0)
+                else:
+                    gt1 = km & (z > 1.0)
+                    lfact_znk = tl.sum(
+                        tl.where(gt1, libdevice.lgamma(tl.where(gt1, z + 1.0, 1.0)), 0.0),
+                        axis=0,
+                    )
+                    step_elbo = lfact_znk - lf
+                old_e = tl.load(elbo_sum_ptr + n).to(tl.float64)
+                tl.store(elbo_sum_ptr + n, old_e + step_elbo)
 
         if WRITE_ORDER:
             # Stable descending argsort on non-negative float32 theta via bitcast.
@@ -603,6 +622,7 @@ if _TRITON_AVAILABLE:
         znk_ptr,  # (N, K) fp64, zeroed by the caller
         zsum_ptr,  # (N, G, T_OUT) strided fp64 if RETAIN_MODE==1; (K, G) fp64 if RETAIN_MODE==2
         state_to_type_ptr,  # (K,) int32 when MAP_TYPES else unused
+        elbo_lfact_ptr,  # (N,) fp64 when COMPUTE_ELBO else unused
         G,
         K,
         T_OUT,
@@ -616,6 +636,7 @@ if _TRITON_AVAILABLE:
         SEPARATE_MAL: tl.constexpr,
         HAS_TOTAL: tl.constexpr,
         SORTED: tl.constexpr,
+        COMPUTE_ELBO: tl.constexpr,
         BLOCK_G: tl.constexpr,
     ):
         n = tl.program_id(1).to(tl.int64)
@@ -650,6 +671,7 @@ if _TRITON_AVAILABLE:
         p_rem = total
         zbase = zsum_ptr + n * zsum_stride_n + g * zsum_stride_g
         key_n = seed + n * K * _KEY_STRIDE_C
+        elbo_tile = tl.zeros((), dtype=tl.float64)
         idx = 0
         while (idx < K - 1) & (tl.max(rem, axis=0) > 0.0):
             k = tl.load(order_ptr + n * K + idx).to(tl.int32) if SORTED else idx
@@ -678,6 +700,17 @@ if _TRITON_AVAILABLE:
                     elif RETAIN_MODE == 2:
                         hit = gm & (d > 0.0)
                         tl.atomic_add(zsum_ptr + k * G + g, d.to(tl.float64), mask=hit)
+                    if COMPUTE_ELBO:
+                        gt1 = gm & (d > 1.0)
+                        if tl.max(gt1.to(tl.int32), axis=0) > 0:
+                            elbo_tile += tl.sum(
+                                tl.where(
+                                    gt1,
+                                    libdevice.lgamma(tl.where(gt1, d.to(tl.float64) + 1.0, 1.0)),
+                                    0.0,
+                                ),
+                                axis=0,
+                            )
                     rem -= d
                 p_rem -= w
             idx += 1
@@ -694,6 +727,20 @@ if _TRITON_AVAILABLE:
             elif RETAIN_MODE == 2:
                 hit = gm & (rem > 0.0)
                 tl.atomic_add(zsum_ptr + last_k * G + g, rem.to(tl.float64), mask=hit)
+            if COMPUTE_ELBO:
+                gt1 = gm & (rem > 1.0)
+                if tl.max(gt1.to(tl.int32), axis=0) > 0:
+                    elbo_tile += tl.sum(
+                        tl.where(
+                            gt1,
+                            libdevice.lgamma(tl.where(gt1, rem.to(tl.float64) + 1.0, 1.0)),
+                            0.0,
+                        ),
+                        axis=0,
+                    )
+        if COMPUTE_ELBO:
+            if elbo_tile > 0.0:
+                tl.atomic_add(elbo_lfact_ptr + n, elbo_tile)
 
 
 def triton_gibbs_z(
@@ -710,6 +757,7 @@ def triton_gibbs_z(
     total: "torch.Tensor | None" = None,
     order: "torch.Tensor | None" = None,
     poisson: bool = False,
+    elbo_lfact: "torch.Tensor | None" = None,
 ) -> None:
     """One fused Z draw (exact multinomial or independent Poisson) for every (n, g).
 
@@ -784,6 +832,7 @@ def triton_gibbs_z(
             num_warps=_NUM_WARPS,
         )
     else:
+        compute_elbo = elbo_lfact is not None
         _gibbs_z_kernel[grid](
             phi,
             psi_mal if separate_mal else phi,
@@ -794,6 +843,7 @@ def triton_gibbs_z(
             Z_nk,
             Z_sum if retain_mode > 0 else Z_nk,  # never dereferenced when RETAIN_MODE == 0
             state_to_type if map_types else Z_nk,
+            elbo_lfact if compute_elbo else Z_nk,
             G,
             K,
             t_out,
@@ -807,6 +857,7 @@ def triton_gibbs_z(
             SEPARATE_MAL=separate_mal,
             HAS_TOTAL=has_total,
             SORTED=sorted_k,
+            COMPUTE_ELBO=compute_elbo,
             BLOCK_G=_BLOCK_G,
             num_warps=_NUM_WARPS,
         )
@@ -825,6 +876,8 @@ def triton_dirichlet_step(
     fixed_mask: "torch.Tensor | None" = None,
     tau: "torch.Tensor | None" = None,
     k_free: int = 0,
+    elbo_lfact: "torch.Tensor | None" = None,
+    elbo_sum: "torch.Tensor | None" = None,
 ) -> None:
     """One fused Dirichlet theta update: zeroes ``Z_nk``, draws ``theta``,
     accumulates retained moments, and optionally writes stable descending ``order``.
@@ -836,6 +889,7 @@ def triton_dirichlet_step(
     num_warps = 1 if block_k <= 32 else (2 if block_k <= 128 else 4)
     conditional = fixed_mask is not None
     write_order = order is not None
+    compute_elbo = retain and (elbo_lfact is not None) and (elbo_sum is not None)
     _dirichlet_step_kernel[(N,)](
         Z_nk,
         theta,
@@ -844,6 +898,8 @@ def triton_dirichlet_step(
         order if write_order else Z_nk,
         fixed_mask if conditional else Z_nk,
         tau if conditional else Z_nk,
+        elbo_lfact if compute_elbo else Z_nk,
+        elbo_sum if compute_elbo else Z_nk,
         K,
         k_free if conditional else K,
         float(alpha),
@@ -851,6 +907,7 @@ def triton_dirichlet_step(
         RETAIN=retain,
         WRITE_ORDER=write_order,
         CONDITIONAL=conditional,
+        COMPUTE_ELBO=compute_elbo,
         BLOCK_K=block_k,
         num_warps=num_warps,
     )

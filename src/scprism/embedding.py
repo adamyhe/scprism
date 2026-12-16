@@ -19,7 +19,7 @@ from .run_prism import (
     _normalize_backend_options,
     _resolve_method_backend,
 )
-from .sampler.conditional import run_all_joint_conditional
+from .sampler.conditional import _accepts_kwarg, run_all_joint_conditional
 from .sampler.protocol import SamplerBackend
 from .types import EmbeddingResult, JointPost, NMFControl, RefTumor, SCPrism, ThetaPost
 
@@ -132,19 +132,32 @@ def _run_embedding_e_step(
     backend: SamplerBackend,
     n_jobs: int,
     progress: bool,
+    compute_elbo: bool = False,
 ) -> JointPost:
     phi_hat = np.vstack([eta, psi_env])
     run_stats = getattr(backend, "run_all_joint_conditional_stats", None)
     if run_stats is not None:
-        Z_gt, theta, theta_cv, constant = run_stats(
-            X=X,
-            phi=phi_hat,
-            options=inference_options,
-            theta_fixed=theta_fixed,
-            fixed_mask=fixed_mask,
-            n_jobs=n_jobs,
-            progress=progress,
-        )
+        if compute_elbo and _accepts_kwarg(run_stats, "compute_elbo"):
+            Z_gt, theta, theta_cv, constant = run_stats(
+                X=X,
+                phi=phi_hat,
+                options=inference_options,
+                theta_fixed=theta_fixed,
+                fixed_mask=fixed_mask,
+                n_jobs=n_jobs,
+                progress=progress,
+                compute_elbo=True,
+            )
+        else:
+            Z_gt, theta, theta_cv, constant = run_stats(
+                X=X,
+                phi=phi_hat,
+                options=inference_options,
+                theta_fixed=theta_fixed,
+                fixed_mask=fixed_mask,
+                n_jobs=n_jobs,
+                progress=progress,
+            )
     else:
         Z, theta, theta_cv, constant = run_all_joint_conditional(
             X=X,
@@ -155,6 +168,7 @@ def _run_embedding_e_step(
             backend=backend,
             n_jobs=n_jobs,
             progress=progress,
+            compute_elbo=compute_elbo,
         )
         Z_gt = Z.sum(axis=0)
     return JointPost(
@@ -314,6 +328,7 @@ def learn_embedding(
     for i in progress_mod.iter_progress(
         range(cycle), enabled=progress, total=cycle, desc="embedding EM"
     ):
+        want_elbo = bool(elbo_every and ((i + 1) % elbo_every == 0))
         joint = _run_embedding_e_step(
             X=scp_result.prism.mixture,
             eta=eta_post,
@@ -328,6 +343,7 @@ def learn_embedding(
             backend=backend_obj,
             n_jobs=n_jobs,
             progress=progress,
+            compute_elbo=want_elbo,
         )
         Z_tumor = joint.z_gt()[:, : eta_post.shape[0]]
         eta_post, opt_value = _update_eta(
@@ -337,7 +353,7 @@ def learn_embedding(
             progress,
         )
         last_joint = joint
-        if elbo_every and ((i + 1) % elbo_every == 0):
+        if want_elbo:
             elbo_values.append(_compute_embedding_elbo(opt_value, reference.psi_env, joint))
 
     if last_joint is None:  # pragma: no cover - guarded by cycle validation

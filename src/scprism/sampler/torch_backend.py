@@ -357,13 +357,15 @@ class TorchGibbsBackend:
         X_n: np.ndarray,
         phi: np.ndarray,
         options: InferenceOptions,
+        *,
+        compute_elbo: bool = False,
     ) -> SamplerResult:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
         self._seed(control)
         X = self._to(X_n).unsqueeze(0)  # (1, G)
         phi_t = self._to(phi)
-        Z, theta, theta_cv = self._joint_fn(
+        Z, theta, theta_cv, elbo = self._joint_fn(
             X,
             phi_t,
             control.chain_length,
@@ -371,12 +373,13 @@ class TorchGibbsBackend:
             control.thinning,
             control.alpha,
             allocation_sampler == "poisson",
+            compute_elbo=compute_elbo,
         )
         return SamplerResult(
             Z=Z.squeeze(0).cpu().numpy().astype(np.float64),
             theta=theta.squeeze(0).cpu().numpy().astype(np.float64),
             theta_cv=theta_cv.squeeze(0).cpu().numpy().astype(np.float64),
-            elbo_constant=0.0,
+            elbo_constant=float(elbo),
         )
 
     @torch.inference_mode()
@@ -415,20 +418,23 @@ class TorchGibbsBackend:
         options: InferenceOptions,
         theta_fixed: np.ndarray,
         fixed_mask: np.ndarray,
+        *,
+        compute_elbo: bool = False,
     ) -> SamplerResult:
-        Z, theta, theta_cv, _ = self.run_all_joint_conditional(
+        Z, theta, theta_cv, elbo = self.run_all_joint_conditional(
             np.asarray(X_n, dtype=np.float64)[None, :],
             phi,
             options,
             np.asarray(theta_fixed, dtype=np.float64)[None, :],
             fixed_mask,
             n_jobs=1,
+            compute_elbo=compute_elbo,
         )
         return SamplerResult(
             Z=Z[0],
             theta=theta[0],
             theta_cv=theta_cv[0],
-            elbo_constant=0.0,
+            elbo_constant=elbo,
         )
 
     @torch.inference_mode()
@@ -439,6 +445,7 @@ class TorchGibbsBackend:
         options: InferenceOptions,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
@@ -460,10 +467,11 @@ class TorchGibbsBackend:
         Z_out = np.empty((N, G, K), dtype=np.float64)
         theta_out = np.empty((N, K), dtype=np.float64)
         cv_out = np.empty((N, K), dtype=np.float64)
+        elbo_total = 0.0
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
             if self._use_triton:
-                Z_ntg, theta_c, cv_c = _gibbs_joint_batch_triton(
+                Z_ntg, theta_c, cv_c, elbo_c = _gibbs_joint_batch_triton(
                     X_t,
                     phi_t,
                     control.chain_length,
@@ -472,11 +480,12 @@ class TorchGibbsBackend:
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
                     return_ntg_fp64=True,
+                    compute_elbo=compute_elbo,
                 )
                 _copy_ntg_to_ngk(Z_ntg, Z_out, start)
                 del Z_ntg
             else:
-                Z_c, theta_c, cv_c = self._joint_fn(
+                Z_c, theta_c, cv_c, elbo_c = self._joint_fn(
                     X_t,
                     phi_t,
                     control.chain_length,
@@ -484,12 +493,14 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     allocation_sampler == "poisson",
+                    compute_elbo=compute_elbo,
                 )
                 Z_out[start:end] = Z_c.cpu().numpy()
                 del Z_c
             theta_out[start:end] = theta_c.cpu().numpy()
             cv_out[start:end] = cv_c.cpu().numpy()
-        return Z_out, theta_out, cv_out, 0.0
+            elbo_total += float(elbo_c)
+        return Z_out, theta_out, cv_out, elbo_total
 
     @torch.inference_mode()
     def run_all_joint_merged(
@@ -501,6 +512,7 @@ class TorchGibbsBackend:
         n_types: int,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Joint Gibbs accumulating cell-type ``Z`` ``(N, G, T)`` directly.
 
@@ -530,10 +542,11 @@ class TorchGibbsBackend:
         Z_out = np.empty((N, G, n_types), dtype=np.float64)
         theta_out = np.empty((N, K), dtype=np.float64)
         cv_out = np.empty((N, K), dtype=np.float64)
+        elbo_total = 0.0
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
             if self._use_triton:
-                Z_ntg, theta_NK, theta_cv_NK = _gibbs_joint_merged_batch_triton(
+                Z_ntg, theta_NK, theta_cv_NK, elbo_c = _gibbs_joint_merged_batch_triton(
                     X_t,
                     phi_t,
                     s2t_t,
@@ -544,11 +557,12 @@ class TorchGibbsBackend:
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
                     return_ntg_fp64=True,
+                    compute_elbo=compute_elbo,
                 )
                 _copy_ntg_to_ngk(Z_ntg, Z_out, start)
                 del Z_ntg
             else:
-                Z_c, theta_NK, theta_cv_NK = self._joint_fn(
+                Z_c, theta_NK, theta_cv_NK, elbo_c = self._joint_fn(
                     X_t,
                     phi_t,
                     control.chain_length,
@@ -558,12 +572,14 @@ class TorchGibbsBackend:
                     allocation_sampler == "poisson",
                     state_to_type=s2t_t,
                     n_types=n_types,
+                    compute_elbo=compute_elbo,
                 )
                 Z_out[start:end] = Z_c.cpu().numpy()
                 del Z_c
             theta_out[start:end] = theta_NK.cpu().numpy()
             cv_out[start:end] = theta_cv_NK.cpu().numpy()
-        return Z_out, theta_out, cv_out, 0.0
+            elbo_total += float(elbo_c)
+        return Z_out, theta_out, cv_out, elbo_total
 
     @torch.inference_mode()
     def run_all_theta_only(
@@ -720,6 +736,7 @@ class TorchGibbsBackend:
         fixed_mask: np.ndarray,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
@@ -728,7 +745,7 @@ class TorchGibbsBackend:
         phi_t = self._to(phi)
         theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
         fixed_mask_t = torch.as_tensor(fixed_mask, dtype=torch.bool, device=self.device)
-        Z_NGK, theta_NK, theta_cv_NK = _gibbs_joint_conditional_batch(
+        Z_NGK, theta_NK, theta_cv_NK, elbo = _gibbs_joint_conditional_batch(
             X_t,
             phi_t,
             theta_fixed_t,
@@ -739,12 +756,13 @@ class TorchGibbsBackend:
             control.alpha,
             allocation_sampler == "poisson",
             use_triton=self._use_triton,
+            compute_elbo=compute_elbo,
         )
         return (
             Z_NGK.cpu().numpy().astype(np.float64),
             theta_NK.cpu().numpy().astype(np.float64),
             theta_cv_NK.cpu().numpy().astype(np.float64),
-            0.0,
+            float(elbo),
         )
 
     @torch.inference_mode()
@@ -757,6 +775,7 @@ class TorchGibbsBackend:
         fixed_mask: np.ndarray,
         n_jobs: int = 1,
         progress: bool = False,
+        compute_elbo: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Embedding E-step returning ``Z_gt`` ``(G, K)`` directly on device.
 
@@ -778,7 +797,7 @@ class TorchGibbsBackend:
             X_t = self._to_cached(X, "X")
             theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
             if self._use_triton:
-                Z_gt, theta_NK, theta_cv_NK = _gibbs_joint_conditional_stats_batch_triton(
+                Z_gt, theta_NK, theta_cv_NK, elbo = _gibbs_joint_conditional_stats_batch_triton(
                     X_t,
                     phi_t,
                     theta_fixed_t,
@@ -788,9 +807,10 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
+                    compute_elbo=compute_elbo,
                 )
             else:
-                Z_NGK, theta_NK, theta_cv_NK = _gibbs_joint_conditional_batch(
+                Z_NGK, theta_NK, theta_cv_NK, elbo = _gibbs_joint_conditional_batch(
                     X_t,
                     phi_t,
                     theta_fixed_t,
@@ -801,23 +821,25 @@ class TorchGibbsBackend:
                     control.alpha,
                     allocation_sampler == "poisson",
                     use_triton=False,
+                    compute_elbo=compute_elbo,
                 )
                 Z_gt = Z_NGK.sum(dim=0, dtype=torch.float64)
             return (
                 Z_gt.cpu().numpy().astype(np.float64),
                 theta_NK.cpu().numpy().astype(np.float64),
                 theta_cv_NK.cpu().numpy().astype(np.float64),
-                0.0,
+                float(elbo),
             )
 
         Z_gt_out = np.zeros((G, K), dtype=np.float64)
         theta_out = np.empty((N, K), dtype=np.float64)
         cv_out = np.empty((N, K), dtype=np.float64)
+        elbo_total = 0.0
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
             theta_fixed_t = self._to(theta_fixed[start:end])
             if self._use_triton:
-                Z_gt_c, theta_c, cv_c = _gibbs_joint_conditional_stats_batch_triton(
+                Z_gt_c, theta_c, cv_c, elbo_c = _gibbs_joint_conditional_stats_batch_triton(
                     X_t,
                     phi_t,
                     theta_fixed_t,
@@ -827,9 +849,10 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
+                    compute_elbo=compute_elbo,
                 )
             else:
-                Z_NGK, theta_c, cv_c = _gibbs_joint_conditional_batch(
+                Z_NGK, theta_c, cv_c, elbo_c = _gibbs_joint_conditional_batch(
                     X_t,
                     phi_t,
                     theta_fixed_t,
@@ -840,13 +863,15 @@ class TorchGibbsBackend:
                     control.alpha,
                     allocation_sampler == "poisson",
                     use_triton=False,
+                    compute_elbo=compute_elbo,
                 )
                 Z_gt_c = Z_NGK.sum(dim=0, dtype=torch.float64)
                 del Z_NGK
             Z_gt_out += Z_gt_c.cpu().numpy().astype(np.float64)
             theta_out[start:end] = theta_c.cpu().numpy()
             cv_out[start:end] = cv_c.cpu().numpy()
-        return Z_gt_out, theta_out, cv_out, 0.0
+            elbo_total += float(elbo_c)
+        return Z_gt_out, theta_out, cv_out, elbo_total
 
 
 
