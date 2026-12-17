@@ -220,7 +220,7 @@ selecting `workqueue` whenever `torch` is loaded or importable). Setting
 
 ## Continuous integration
 
-- `.github/workflows/ci.yml` runs the core suite on Python 3.11 through 3.14
+- `.github/workflows/ci.yml` runs the core suite on Python 3.11 through 3.15
   (excluding `slow`, `fullequiv`, and `torch`).
 - `.github/workflows/equivalence.yml` runs the slow GBM equivalence suite
   nightly and on manual dispatch.

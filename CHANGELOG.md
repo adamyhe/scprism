@@ -18,7 +18,7 @@ Several of the GPU, sparse-CSR, and Gibbs optimizations in this release were ins
 
 ### Changed
 
-- **Python version requirement:** Dropped support for end-of-life Python 3.10 (`requires-python = ">=3.11"`), aligning with SPEC 0 and current scientific Python / scverse releases. Users on Python 3.10 can continue installing `scprism==0.2.0`.
+- **Python version support (`3.11–3.15`):** Dropped support for end-of-life Python 3.10 (`requires-python = ">=3.11"`) and added Python 3.15 support and CI coverage, aligning with SPEC 0 and current scientific Python / scverse releases. Users on Python 3.10 can continue installing `scprism==0.2.0`.
 - **Fused persistent Triton fixed-point loops (`src/scprism/sampler/triton_kernels.py`):**
   - Fused tumor-mode final theta and conditional tumor-embedding E-steps into single-launch persistent Triton kernels (pipelined without per-tile max branches when `tol == 0`).
   - On TCGA-GBM (`N=169, G=16,145, K=73, C=6`), cuts CUDA InstaPrism end-to-end deconvolution from **0.092 s to 0.067 s** (`final_theta` 25.6 ms → 8.0 ms; **517× faster** than R InstaPrism), 5,000-tumor cohort scaling from **0.93 s to 0.87 s**, and 20-cycle CUDA fixed-point tumor-program embedding from **0.65 s to 0.46 s** (**71× faster** than 20-cycle GPU Gibbs MCEM; E-step 332 ms → 126 ms).

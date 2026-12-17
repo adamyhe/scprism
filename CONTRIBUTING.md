@@ -34,7 +34,7 @@ uv run python benchmarks/benchmark_backends.py --quick
 ## Regular CI Tests
 
 The main CI workflow runs on pushes to `main` and pull requests for Python 3.11
-through 3.14:
+through 3.15:
 
 ```bash
 uv run pytest -m "not slow and not fullequiv and not torch" \
