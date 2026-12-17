@@ -4,7 +4,9 @@ All notable changes to `scprism` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-16
+
+Several of the GPU, sparse-CSR, and Gibbs optimizations in this release were inspired by [`rec3141/scprism-rs`](https://github.com/rec3141/scprism-rs) by [@rec3141](https://github.com/rec3141).
 
 ### Added
 
@@ -16,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- **Python version requirement:** Dropped support for end-of-life Python 3.10 (`requires-python = ">=3.11"`), aligning with SPEC 0 and current scientific Python / scverse releases. Users on Python 3.10 can continue installing `scprism==0.2.0`.
 - **Fused persistent Triton fixed-point loops (`src/scprism/sampler/triton_kernels.py`):**
   - Fused tumor-mode final theta and conditional tumor-embedding E-steps into single-launch persistent Triton kernels (pipelined without per-tile max branches when `tol == 0`).
   - On TCGA-GBM (`N=169, G=16,145, K=73, C=6`), cuts CUDA InstaPrism end-to-end deconvolution from **0.092 s to 0.067 s** (`final_theta` 25.6 ms → 8.0 ms; **517× faster** than R InstaPrism), 5,000-tumor cohort scaling from **0.93 s to 0.87 s**, and 20-cycle CUDA fixed-point tumor-program embedding from **0.65 s to 0.46 s** (**71× faster** than 20-cycle GPU Gibbs MCEM; E-step 332 ms → 126 ms).
