@@ -420,6 +420,9 @@ def learn_embedding(
         else:
             selected_cv_opts = _method_options("bayesprism", None, K_total)
         cv_options_used = _normalize_backend_options(cv_backend_obj, selected_cv_opts)
+        if reference.pseudo_min == 0.0:
+            cv_options_used = dict(cv_options_used)
+            cv_options_used["alpha"] = max(1.0, float(cv_options_used["alpha"]))
         cv_joint = _run_embedding_e_step(
             X=scp_result.prism.mixture,
             eta=eta_post,
