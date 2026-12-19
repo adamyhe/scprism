@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.4.0] - 2026-12-18
 
+MAP warm-starting for hybrid Gibbs uncertainty estimation and its 100,000-iteration convergence validation were developed from the theoretical insight and benchmark design suggested by [@tinyi](https://github.com/tinyi) and [@wnattt](https://github.com/wnattt).
+
 ### Added
 
 - **MAP warm-starting (`theta_init`) for Gibbs sampling across all backends:**
