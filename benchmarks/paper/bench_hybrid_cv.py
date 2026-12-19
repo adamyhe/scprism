@@ -81,6 +81,389 @@ def _time_fn(fn, backend: str, repeats: int, warmup: bool = True):
     return res, summarize_times(ts), vram_alloc, vram_res
 
 
+def _moments_from_trace(draws: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    d64 = draws.astype(np.float64)
+    mean = d64.mean(axis=0)
+    var = np.maximum(d64.var(axis=0, ddof=0), 0.0)
+    cv = np.sqrt(var) / np.maximum(mean, 1e-300)
+    return mean, cv
+
+
+def _autocorr_summary(draws: np.ndarray, mask: np.ndarray, max_lag: int = 50) -> dict[str, Any]:
+    _, n_samples, n_comp = draws.shape
+    d64 = draws.astype(np.float64)
+    rho1s: list[float] = []
+    taus: list[float] = []
+    for n in range(n_samples):
+        for k in range(n_comp):
+            if not mask[n, k]:
+                continue
+            x = d64[:, n, k]
+            x = x - x.mean()
+            v = float(np.dot(x, x))
+            if v <= 1e-30:
+                continue
+            rho1s.append(float(np.dot(x[:-1], x[1:]) / v))
+            tau = 1.0
+            for lag in range(1, min(max_lag, x.shape[0] - 1) + 1):
+                rl = float(np.dot(x[:-lag], x[lag:]) / v)
+                if rl <= 0.0:
+                    break
+                tau += 2.0 * rl
+            taus.append(tau)
+    return {
+        "n_entries": len(taus),
+        "rho1_median": float(np.median(rho1s)) if rho1s else float("nan"),
+        "rho1_p90": float(np.percentile(rho1s, 90)) if rho1s else float("nan"),
+        "rho1_max": float(np.max(rho1s)) if rho1s else float("nan"),
+        "tau_median": float(np.median(taus)) if taus else float("nan"),
+        "tau_p90": float(np.percentile(taus, 90)) if taus else float("nan"),
+        "tau_max": float(np.max(taus)) if taus else float("nan"),
+    }
+
+
+def _eval_cv_vs_gt(
+    mean: np.ndarray,
+    cv: np.ndarray,
+    gt_mean: np.ndarray,
+    gt_cv: np.ndarray,
+    active_mask: np.ndarray,
+    subst_mask: np.ndarray,
+) -> dict[str, float]:
+    ratios = cv[subst_mask] / gt_cv[subst_mask]
+    log_err_sub = np.log(np.maximum(cv[subst_mask], 1e-12)) - np.log(
+        np.maximum(gt_cv[subst_mask], 1e-12)
+    )
+    rel_err_sub = np.abs(cv[subst_mask] - gt_cv[subst_mask]) / gt_cv[subst_mask]
+    return {
+        "theta_max_diff": float(np.max(np.abs(mean - gt_mean))),
+        "theta_rmse": float(np.sqrt(np.mean((mean - gt_mean) ** 2))),
+        "cv_spearman_active": float(stats.spearmanr(cv[active_mask], gt_cv[active_mask]).statistic),
+        "cv_median_ratio_subst": float(np.median(ratios)),
+        "cv_iqr_ratio_subst": float(np.percentile(ratios, 75) - np.percentile(ratios, 25)),
+        "cv_rel_mae_subst": float(np.mean(rel_err_sub)),
+        "cv_log_rmse_subst": float(np.sqrt(np.mean(log_err_sub**2))),
+    }
+
+
+def _run_triton_trace(
+    X_t,
+    phi_t,
+    theta_init_t,
+    n_iters: int,
+    alpha: float,
+    seed: int,
+    *,
+    record_from: int = 0,
+    psi_mal_t=None,
+    fixed_mask_t=None,
+    tau_t=None,
+) -> np.ndarray:
+    import torch
+
+    from scprism.sampler.triton_gibbs import (
+        _iteration_seeds,
+        triton_dirichlet_step,
+        triton_gibbs_z,
+    )
+
+    n_samples = X_t.shape[0]
+    k_cnt = (phi_t.shape[0] + 1) if psi_mal_t is not None else phi_t.shape[0]
+    k_free = int((~fixed_mask_t).sum().item()) if fixed_mask_t is not None else k_cnt
+    device = X_t.device
+    torch.manual_seed(seed)
+    theta = theta_init_t.to(device=device, dtype=torch.float32).clone().contiguous()
+    Z_nk = torch.zeros((n_samples, k_cnt), device=device, dtype=torch.float64)
+    theta_sum = torch.zeros((n_samples, k_cnt), device=device, dtype=torch.float64)
+    theta2_sum = torch.zeros((n_samples, k_cnt), device=device, dtype=torch.float64)
+
+    n_rec = max(0, n_iters - record_from)
+    trace = torch.empty((n_rec, n_samples, k_cnt), device=device, dtype=torch.float32)
+    z_seeds = _iteration_seeds(n_samples, k_cnt)
+    d_seeds = _iteration_seeds(n_samples, k_cnt)
+    for it in range(n_iters):
+        triton_gibbs_z(
+            phi_t,
+            theta,
+            X_t,
+            Z_nk,
+            None,
+            next(z_seeds),
+            psi_mal=psi_mal_t,
+        )
+        triton_dirichlet_step(
+            Z_nk,
+            theta,
+            theta_sum,
+            theta2_sum,
+            alpha,
+            next(d_seeds),
+            retain=False,
+            fixed_mask=fixed_mask_t,
+            tau=tau_t,
+            k_free=k_free,
+        )
+        if it >= record_from:
+            trace[it - record_from].copy_(theta)
+    torch.cuda.synchronize()
+    return trace.cpu().numpy()
+
+
+def _summarize_convergence_regime(
+    gt_draws: np.ndarray,
+    traces_unif: list[np.ndarray],
+    traces_map: list[np.ndarray],
+    chain_lengths: list[int],
+    traj_iters: list[int],
+    col_slice: slice | None = None,
+) -> dict[str, Any]:
+    if col_slice is not None:
+        gt_draws = gt_draws[:, :, col_slice]
+        traces_unif = [t[:, :, col_slice] for t in traces_unif]
+        traces_map = [t[:, :, col_slice] for t in traces_map]
+
+    gt_mean, gt_cv = _moments_from_trace(gt_draws)
+    half = gt_draws.shape[0] // 2
+    m1, cv1 = _moments_from_trace(gt_draws[:half])
+    m2, cv2 = _moments_from_trace(gt_draws[half:])
+    active = (gt_mean >= 1e-4) & np.isfinite(gt_cv) & (gt_cv > 0.0)
+    subst = (gt_mean >= 0.05) & np.isfinite(gt_cv) & (gt_cv > 0.0)
+    gt_stab = _eval_cv_vs_gt(m1, cv1, m2, cv2, active, subst)
+
+    trajectory = []
+    for it in traj_iters:
+        idx = it - 1
+        u_max = [float(np.max(np.abs(tr[idx] - gt_mean))) for tr in traces_unif]
+        m_max = [float(np.max(np.abs(tr[idx] - gt_mean))) for tr in traces_map]
+        u_rmse = [float(np.sqrt(np.mean((tr[idx] - gt_mean) ** 2))) for tr in traces_unif]
+        m_rmse = [float(np.sqrt(np.mean((tr[idx] - gt_mean) ** 2))) for tr in traces_map]
+        trajectory.append(
+            {
+                "iter": int(it),
+                "unif_max_mean": float(np.mean(u_max)),
+                "unif_max_std": float(np.std(u_max)),
+                "map_max_mean": float(np.mean(m_max)),
+                "map_max_std": float(np.std(m_max)),
+                "unif_rmse_mean": float(np.mean(u_rmse)),
+                "map_rmse_mean": float(np.mean(m_rmse)),
+            }
+        )
+
+    def _agg_curve(traces: list[np.ndarray], schedule_fn) -> list[dict[str, Any]]:
+        pts: list[dict[str, Any]] = []
+        for L in chain_lengths:
+            burn_in, thin = schedule_fn(L)
+            idx = np.arange(burn_in, L, thin)
+            per_seed = []
+            for tr in traces:
+                m, cv = _moments_from_trace(tr[idx])
+                per_seed.append(_eval_cv_vs_gt(m, cv, gt_mean, gt_cv, active, subst))
+            row: dict[str, Any] = {
+                "chain_length": int(L),
+                "burn_in": int(burn_in),
+                "thinning": int(thin),
+                "n_retained": int(idx.size),
+            }
+            for k in per_seed[0]:
+                vals = [d[k] for d in per_seed]
+                row[f"{k}_mean"] = float(np.mean(vals))
+                row[f"{k}_std"] = float(np.std(vals))
+            pts.append(row)
+        return pts
+
+    burn_short = min(50, chain_lengths[0] // 2)
+    curves = {
+        "map_b50_th1": _agg_curve(traces_map, lambda L: (burn_short, 1)),
+        "unif_b50_th1": _agg_curve(traces_unif, lambda L: (burn_short, 1)),
+        "unif_half_th2": _agg_curve(traces_unif, lambda L: (L // 2, 2)),
+    }
+    return {
+        "n_active": int(active.sum()),
+        "n_subst": int(subst.sum()),
+        "gt_stability_half_vs_half": gt_stab,
+        "autocorr_subst": _autocorr_summary(gt_draws, subst),
+        "autocorr_active": _autocorr_summary(gt_draws, active),
+        "trajectory": trajectory,
+        "curves": curves,
+    }
+
+
+def _run_map_warmstart_convergence(
+    prism,
+    scp_ip,
+    emb_fp,
+    alpha: float,
+    quick: bool,
+) -> dict[str, Any]:
+    """Benchmark burn-in & CV convergence vs 100k-iter numerical ground truth on CUDA."""
+    import torch
+
+    from scprism.embedding import _theta_env_from_result
+    from scprism.sampler.torch_backend import TorchInstaPrismBackend
+
+    device = torch.device("cuda")
+    ref = scp_ip.reference_update
+    theta_f = scp_ip.posterior_theta_f
+    assert ref is not None and theta_f is not None
+
+    n_total = prism.mixture.shape[0]
+    n_sub = min(8 if quick else 32, n_total)
+    purity = theta_f.theta[:, 0]
+    order = np.argsort(purity)
+    sub_idx = order[np.linspace(0, n_total - 1, n_sub, dtype=int)]
+
+    gt_iters = 2_000 if quick else 100_000
+    gt_burn = 400 if quick else 10_000
+    n_seeds = 3 if quick else 10
+    short_len = 200 if quick else 1_000
+    chain_lengths = (
+        [40, 80, 120, 160, 200]
+        if quick
+        else [100, 150, 200, 250, 300, 400, 500, 550, 650, 750, 850, 1000]
+    )
+    traj_iters = (
+        [1, 2, 5, 10, 20, 50, 100, 200]
+        if quick
+        else [1, 2, 3, 4, 5, 7, 10, 15, 20, 30, 50, 75, 100, 150, 200, 300, 500]
+    )
+    seeds = [1001 + i for i in range(n_seeds)]
+
+    X_sub = np.ascontiguousarray(prism.mixture[sub_idx], dtype=np.float64)
+    psi_mal_sub = np.ascontiguousarray(ref.psi_mal[sub_idx], dtype=np.float64)
+    psi_env = np.ascontiguousarray(ref.psi_env, dtype=np.float64)
+    X_t = torch.as_tensor(X_sub, device=device, dtype=torch.float32)
+    psi_mal_t = torch.as_tensor(psi_mal_sub, device=device, dtype=torch.float32)
+    psi_env_t = torch.as_tensor(psi_env, device=device, dtype=torch.float32)
+
+    print(
+        f"[B6-warmstart] Running {gt_iters:,}-iter GT + {n_seeds}x{short_len} traces "
+        f"on N={n_sub} stratified tumors ...",
+        flush=True,
+    )
+
+    # --- 1. Stage-3 Deconvolution ---
+    ip_cuda = TorchInstaPrismBackend(device="cuda")
+    c_type = psi_env.shape[0] + 1
+    theta_unif_dec = torch.full((n_sub, c_type), 1.0 / c_type, device=device, dtype=torch.float32)
+    theta_map_dec_np, _ = ip_cuda.run_all_theta_only_tumor(
+        X_sub, psi_mal_sub, psi_env, {"max_iter": 1000, "tol": 1e-6, "alpha": alpha}
+    )
+    theta_map_dec = torch.as_tensor(theta_map_dec_np, device=device, dtype=torch.float32)
+    gt_dec = _run_triton_trace(
+        X_t,
+        psi_env_t,
+        theta_map_dec,
+        gt_iters,
+        alpha,
+        99999,
+        record_from=gt_burn,
+        psi_mal_t=psi_mal_t,
+    )
+    traces_dec_unif = [
+        _run_triton_trace(
+            X_t, psi_env_t, theta_unif_dec, short_len, alpha, s, psi_mal_t=psi_mal_t
+        )
+        for s in seeds
+    ]
+    traces_dec_map = [
+        _run_triton_trace(
+            X_t, psi_env_t, theta_map_dec, short_len, alpha, s, psi_mal_t=psi_mal_t
+        )
+        for s in seeds
+    ]
+    dec_summary = _summarize_convergence_regime(
+        gt_dec, traces_dec_unif, traces_dec_map, chain_lengths, traj_iters
+    )
+    del gt_dec, traces_dec_unif, traces_dec_map
+
+    # --- 2. Conditional Tumor-Program Embedding (on final converged eta) ---
+    k_prog = emb_fp.eta.shape[0]
+    k_env = psi_env.shape[0]
+    k_total = k_prog + k_env
+    phi_emb = np.vstack([emb_fp.eta, psi_env])
+    theta_env_sub = _theta_env_from_result(theta_f, ref)[sub_idx]
+    tau_sub = np.clip(1.0 - theta_env_sub.sum(axis=1), 0.0, 1.0)
+    fixed_mask_np = np.zeros(k_total, dtype=bool)
+    fixed_mask_np[k_prog:] = True
+    theta_fixed_np = np.zeros((n_sub, k_total), dtype=np.float64)
+    theta_fixed_np[:, k_prog:] = theta_env_sub
+
+    # Compute tightly converged conditional fixed-point MAP on the final eta
+    _, theta_map_emb_np, _, _ = ip_cuda.run_all_joint_conditional_stats(
+        X_sub,
+        phi_emb,
+        {"max_iter": 1000, "tol": 1e-6, "alpha": alpha},
+        theta_fixed_np,
+        fixed_mask_np,
+    )
+    theta_unif_emb_np = theta_fixed_np.copy()
+    theta_unif_emb_np[:, :k_prog] = tau_sub[:, None] / k_prog
+
+    phi_emb_t = torch.as_tensor(phi_emb, device=device, dtype=torch.float32)
+    fixed_mask_t = torch.as_tensor(fixed_mask_np, device=device, dtype=torch.bool)
+    tau_t = torch.as_tensor(tau_sub, device=device, dtype=torch.float32)
+    theta_unif_emb_t = torch.as_tensor(theta_unif_emb_np, device=device, dtype=torch.float32)
+    theta_map_emb_t = torch.as_tensor(theta_map_emb_np, device=device, dtype=torch.float32)
+
+    gt_emb = _run_triton_trace(
+        X_t,
+        phi_emb_t,
+        theta_map_emb_t,
+        gt_iters,
+        alpha,
+        88888,
+        record_from=gt_burn,
+        fixed_mask_t=fixed_mask_t,
+        tau_t=tau_t,
+    )
+    traces_emb_unif = [
+        _run_triton_trace(
+            X_t,
+            phi_emb_t,
+            theta_unif_emb_t,
+            short_len,
+            alpha,
+            s + 1000,
+            fixed_mask_t=fixed_mask_t,
+            tau_t=tau_t,
+        )
+        for s in seeds
+    ]
+    traces_emb_map = [
+        _run_triton_trace(
+            X_t,
+            phi_emb_t,
+            theta_map_emb_t,
+            short_len,
+            alpha,
+            s + 1000,
+            fixed_mask_t=fixed_mask_t,
+            tau_t=tau_t,
+        )
+        for s in seeds
+    ]
+    emb_summary = _summarize_convergence_regime(
+        gt_emb,
+        traces_emb_unif,
+        traces_emb_map,
+        chain_lengths,
+        traj_iters,
+        col_slice=slice(0, k_prog),
+    )
+    print("[B6-warmstart] Done.", flush=True)
+    return {
+        "n_samples": int(n_sub),
+        "sample_indices": [int(i) for i in sub_idx],
+        "purity_range": [float(purity[sub_idx].min()), float(purity[sub_idx].max())],
+        "gt_chain_length": int(gt_iters),
+        "gt_burn_in": int(gt_burn),
+        "gt_draws": int(gt_iters - gt_burn),
+        "n_seeds": int(n_seeds),
+        "deconvolution": dec_summary,
+        "embedding": emb_summary,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset", choices=("quick", "paper"), default="paper")
@@ -110,8 +493,24 @@ def main(argv: list[str] | None = None) -> int:
     # Use a distinct seed for hybrid CV passes so CUDA hybrid runs do not share
     # the reference CUDA Gibbs random stream (apples-to-apples with CPU hybrid).
     hybrid_seed = int(gibbs_ctrl["seed"]) + 1
-    hybrid_exact_opts = dict(exact_opts, seed=hybrid_seed)
-    hybrid_pois_opts = dict(gibbs_ctrl, allocation_sampler="poisson", seed=hybrid_seed)
+    # Option A (default MAP-warm-started hybrid schedule: burn_in=50, L=550, thin=1)
+    # and Option B (same warm-start with L=1000 for tighter CVs at standard runtime).
+    if quick:
+        hybrid_exact_opts = dict(
+            chain_length=60, burn_in=10, thinning=1, allocation_sampler="exact", seed=hybrid_seed
+        )
+        hybrid_exact_1000_opts = dict(
+            chain_length=100, burn_in=10, thinning=1, allocation_sampler="exact", seed=hybrid_seed
+        )
+        hybrid_pois_opts = dict(
+            chain_length=60, burn_in=10, thinning=1, allocation_sampler="poisson", seed=hybrid_seed
+        )
+    else:
+        hybrid_exact_opts = dict(allocation_sampler="exact", seed=hybrid_seed)
+        hybrid_exact_1000_opts = dict(
+            chain_length=1000, allocation_sampler="exact", seed=hybrid_seed
+        )
+        hybrid_pois_opts = dict(allocation_sampler="poisson", seed=hybrid_seed)
 
     r_theta = (
         r_refs["r_bayesprism_theta_final"]
@@ -140,8 +539,33 @@ def main(argv: list[str] | None = None) -> int:
         deconv_specs.extend(
             [
                 ("ip_cuda", "instaprism", "torch_cuda", False, None, reps, True),
-                ("hybrid_exact_cuda", "instaprism", "torch_cuda", True, hybrid_exact_opts, reps, True),
-                ("hybrid_poisson_cuda", "instaprism", "torch_cuda", True, hybrid_pois_opts, reps, True),
+                (
+                    "hybrid_exact_cuda",
+                    "instaprism",
+                    "torch_cuda",
+                    True,
+                    hybrid_exact_opts,
+                    reps,
+                    True,
+                ),
+                (
+                    "hybrid_exact_1000_cuda",
+                    "instaprism",
+                    "torch_cuda",
+                    True,
+                    hybrid_exact_1000_opts,
+                    reps,
+                    True,
+                ),
+                (
+                    "hybrid_poisson_cuda",
+                    "instaprism",
+                    "torch_cuda",
+                    True,
+                    hybrid_pois_opts,
+                    reps,
+                    True,
+                ),
                 ("full_bp_exact_cuda", "bayesprism", "torch_cuda", False, exact_opts, 1, True),
             ]
         )
@@ -189,6 +613,8 @@ def main(argv: list[str] | None = None) -> int:
             "method": method,
             "backend": backend,
             "compute_cv": compute_cv or method == "bayesprism",
+            "cv_warm_start": bool(scp.control_param.get("cv_warm_start", False)),
+            "cv_inference_options": scp.control_param.get("cv_inference_options"),
             "timing": timing,
             "peak_vram_alloc_mb": vram_a,
             "peak_vram_reserved_mb": vram_r,
@@ -229,14 +655,40 @@ def main(argv: list[str] | None = None) -> int:
         embed_specs.extend(
             [
                 ("fp_cuda", "fixed_point", "torch_cuda", False, None, reps, True),
-                ("hybrid_exact_cuda", "fixed_point", "torch_cuda", True, hybrid_exact_opts, reps, True),
-                ("hybrid_poisson_cuda", "fixed_point", "torch_cuda", True, hybrid_pois_opts, reps, True),
+                (
+                    "hybrid_exact_cuda",
+                    "fixed_point",
+                    "torch_cuda",
+                    True,
+                    hybrid_exact_opts,
+                    reps,
+                    True,
+                ),
+                (
+                    "hybrid_exact_1000_cuda",
+                    "fixed_point",
+                    "torch_cuda",
+                    True,
+                    hybrid_exact_1000_opts,
+                    reps,
+                    True,
+                ),
+                (
+                    "hybrid_poisson_cuda",
+                    "fixed_point",
+                    "torch_cuda",
+                    True,
+                    hybrid_pois_opts,
+                    reps,
+                    True,
+                ),
                 ("full_gibbs_exact_cuda", "gibbs", "torch_cuda", False, exact_opts, 1, False),
             ]
         )
 
     full_emb_omega = None
     full_emb_cv = None
+    fp_emb_for_conv = None
 
     for label, method, backend, compute_cv, cv_or_inf_opts, r_cnt, do_warm in embed_specs:
         print(f"[B6-embed] {label} ({cycle} cycles) ...", flush=True)
@@ -272,6 +724,8 @@ def main(argv: list[str] | None = None) -> int:
         arrays[f"embed__{label}__omega"] = emb.omega
         if emb.omega_cv is not None:
             arrays[f"embed__{label}__omega_cv"] = emb.omega_cv
+        if label == "fp_cuda" or (not has_cuda and label == "fp_cpu_8t"):
+            fp_emb_for_conv = emb
         if label == "full_gibbs_exact_cuda":
             full_emb_omega = emb.omega
             full_emb_cv = emb.omega_cv
@@ -282,6 +736,8 @@ def main(argv: list[str] | None = None) -> int:
                 "backend": backend,
                 "cycle": cycle,
                 "compute_cv": compute_cv or method == "gibbs",
+                "cv_warm_start": bool(emb.control_param.get("cv_warm_start", False)),
+                "cv_inference_options": emb.control_param.get("cv_inference_options"),
                 "timing": timing,
                 "peak_vram_alloc_mb": vram_a,
                 "peak_vram_reserved_mb": vram_r,
@@ -303,6 +759,17 @@ def main(argv: list[str] | None = None) -> int:
                     arrays[f"embed__{lbl}__omega_cv"], full_emb_cv, full_emb_omega
                 )
 
+    # --- Part C: MAP Warm-Start Burn-In & CV Convergence vs 100,000-Iter Ground Truth ---
+    warmstart_conv: dict[str, Any] | None = None
+    if has_cuda and scp_for_embed is not None and fp_emb_for_conv is not None:
+        warmstart_conv = _run_map_warmstart_convergence(
+            prism=prism,
+            scp_ip=scp_for_embed,
+            emb_fp=fp_emb_for_conv,
+            alpha=float(gibbs_ctrl.get("alpha", 1e-8)),
+            quick=quick,
+        )
+
     payload = {
         "benchmark": "B6_hybrid_cv",
         "preset": args.preset,
@@ -315,6 +782,7 @@ def main(argv: list[str] | None = None) -> int:
         "cycle": cycle,
         "deconvolution": deconv_rows,
         "embedding": embed_rows,
+        "map_warmstart_convergence": warmstart_conv,
     }
     args.out_dir.mkdir(parents=True, exist_ok=True)
     write_json_atomic(args.out_dir / "b6_hybrid_cv.json", payload)

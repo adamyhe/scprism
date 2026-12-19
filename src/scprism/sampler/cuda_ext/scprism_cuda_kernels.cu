@@ -492,6 +492,7 @@ __global__ void gibbs_shared_kernel(
     const int32_t* __restrict__ col_map,
     const T* __restrict__ theta_fixed_nk,
     const uint8_t* __restrict__ fixed_mask,
+    const T* __restrict__ theta_init_nk,
     int32_t n_samples,
     int32_t g_cnt,
     int32_t k_cnt,
@@ -537,6 +538,9 @@ __global__ void gibbs_shared_kernel(
         s_elbo_acc = 0.0;
         if (conditional) {
             const T* tf = theta_fixed_nk + static_cast<size_t>(n) * k_cnt;
+            const T* ti = (theta_init_nk != nullptr)
+                              ? (theta_init_nk + static_cast<size_t>(n) * k_cnt)
+                              : nullptr;
             double fixed_sum = 0.0;
             int nf = 0;
             for (int k = 0; k < k_cnt; ++k) {
@@ -549,17 +553,24 @@ __global__ void gibbs_shared_kernel(
             s_n_free = nf;
             double init_free = (nf > 0) ? (tau / static_cast<double>(nf)) : 0.0;
             for (int k = 0; k < k_cnt; ++k) {
-                s_theta[k] = fixed_mask[k] ? static_cast<double>(tf[k]) : init_free;
+                if (fixed_mask[k]) {
+                    s_theta[k] = static_cast<double>(tf[k]);
+                } else {
+                    s_theta[k] = (ti != nullptr) ? static_cast<double>(ti[k]) : init_free;
+                }
                 s_sum[k] = 0.0;
                 s_sum2[k] = 0.0;
                 s_order[k] = k;
             }
         } else {
+            const T* ti = (theta_init_nk != nullptr)
+                              ? (theta_init_nk + static_cast<size_t>(n) * k_cnt)
+                              : nullptr;
             s_tau = 1.0;
             s_n_free = k_cnt;
             double inv_k = 1.0 / static_cast<double>(k_cnt);
             for (int k = 0; k < k_cnt; ++k) {
-                s_theta[k] = inv_k;
+                s_theta[k] = (ti != nullptr) ? static_cast<double>(ti[k]) : inv_k;
                 s_sum[k] = 0.0;
                 s_sum2[k] = 0.0;
                 s_order[k] = k;
@@ -792,6 +803,7 @@ __global__ void gibbs_tumor_theta_kernel(
     const T* __restrict__ x_ng,
     const T* __restrict__ psi_mal_ng,
     const T* __restrict__ psi_env_kg,
+    const T* __restrict__ theta_init_nk,
     int32_t n_samples,
     int32_t g_cnt,
     int32_t k_env,
@@ -825,9 +837,12 @@ __global__ void gibbs_tumor_theta_kernel(
     Xoshiro256PP rng_theta;
     if (tid == 0) {
         rng_theta.seed(sample_mix ^ 0x94d049bb133111ebULL);
+        const T* ti = (theta_init_nk != nullptr)
+                          ? (theta_init_nk + static_cast<size_t>(n) * k_cnt)
+                          : nullptr;
         double inv_k = 1.0 / static_cast<double>(k_cnt);
         for (int k = 0; k < k_cnt; ++k) {
-            s_theta[k] = inv_k;
+            s_theta[k] = (ti != nullptr) ? static_cast<double>(ti[k]) : inv_k;
             s_sum[k] = 0.0;
             s_sum2[k] = 0.0;
             s_order[k] = k;
@@ -1236,6 +1251,7 @@ static int32_t launch_gibbs_shared(
     const int32_t* col_map,
     const T* theta_fixed_nk,
     const uint8_t* fixed_mask,
+    const T* theta_init_nk,
     int32_t n_samples,
     int32_t g_cnt,
     int32_t k_cnt,
@@ -1260,7 +1276,7 @@ static int32_t launch_gibbs_shared(
         static_cast<size_t>(4 * k_cnt) * sizeof(double) +
         static_cast<size_t>(k_cnt) * sizeof(int32_t);
     gibbs_shared_kernel<T><<<n_samples, BLOCK_SIZE, smem_bytes, stream>>>(
-        x_ng, phi_kg, col_map, theta_fixed_nk, fixed_mask,
+        x_ng, phi_kg, col_map, theta_fixed_nk, fixed_mask, theta_init_nk,
         n_samples, g_cnt, k_cnt, m_out, z_mode, sampler,
         max_iter, burn_in, thinning, inv_ret, alpha, base_seed, compute_elbo,
         out_z, out_theta_nk, out_theta_cv_nk, out_elbo
@@ -1273,6 +1289,7 @@ static int32_t launch_gibbs_tumor(
     const T* x_ng,
     const T* psi_mal_ng,
     const T* psi_env_kg,
+    const T* theta_init_nk,
     int32_t n_samples,
     int32_t g_cnt,
     int32_t k_env,
@@ -1293,7 +1310,7 @@ static int32_t launch_gibbs_tumor(
         static_cast<size_t>(4 * k_cnt) * sizeof(double) +
         static_cast<size_t>(k_cnt) * sizeof(int32_t);
     gibbs_tumor_theta_kernel<T><<<n_samples, BLOCK_SIZE, smem_bytes, stream>>>(
-        x_ng, psi_mal_ng, psi_env_kg, n_samples, g_cnt, k_env, sampler,
+        x_ng, psi_mal_ng, psi_env_kg, theta_init_nk, n_samples, g_cnt, k_env, sampler,
         max_iter, burn_in, thinning, inv_ret, alpha, base_seed,
         out_theta_nk, out_theta_cv_nk
     );
@@ -1379,6 +1396,7 @@ extern "C" {
 int32_t scprism_gibbs_shared_f32(
     const float* x_ng, const float* phi_kg, const int32_t* col_map,
     const float* theta_fixed_nk, const uint8_t* fixed_mask,
+    const float* theta_init_nk,
     int32_t n_samples, int32_t g_cnt, int32_t k_cnt, int32_t m_out,
     int32_t z_mode, int32_t sampler, int32_t max_iter, int32_t burn_in,
     int32_t thinning, double inv_ret, double alpha, uint64_t base_seed,
@@ -1386,7 +1404,7 @@ int32_t scprism_gibbs_shared_f32(
     double* out_theta_cv_nk, double* out_elbo, void* stream
 ) {
     return scprism_cuda::launch_gibbs_shared<float>(
-        x_ng, phi_kg, col_map, theta_fixed_nk, fixed_mask,
+        x_ng, phi_kg, col_map, theta_fixed_nk, fixed_mask, theta_init_nk,
         n_samples, g_cnt, k_cnt, m_out, z_mode, sampler, max_iter, burn_in,
         thinning, inv_ret, alpha, base_seed, compute_elbo,
         out_z, out_theta_nk, out_theta_cv_nk, out_elbo,
@@ -1397,6 +1415,7 @@ int32_t scprism_gibbs_shared_f32(
 int32_t scprism_gibbs_shared_f64(
     const double* x_ng, const double* phi_kg, const int32_t* col_map,
     const double* theta_fixed_nk, const uint8_t* fixed_mask,
+    const double* theta_init_nk,
     int32_t n_samples, int32_t g_cnt, int32_t k_cnt, int32_t m_out,
     int32_t z_mode, int32_t sampler, int32_t max_iter, int32_t burn_in,
     int32_t thinning, double inv_ret, double alpha, uint64_t base_seed,
@@ -1404,7 +1423,7 @@ int32_t scprism_gibbs_shared_f64(
     double* out_theta_cv_nk, double* out_elbo, void* stream
 ) {
     return scprism_cuda::launch_gibbs_shared<double>(
-        x_ng, phi_kg, col_map, theta_fixed_nk, fixed_mask,
+        x_ng, phi_kg, col_map, theta_fixed_nk, fixed_mask, theta_init_nk,
         n_samples, g_cnt, k_cnt, m_out, z_mode, sampler, max_iter, burn_in,
         thinning, inv_ret, alpha, base_seed, compute_elbo,
         out_z, out_theta_nk, out_theta_cv_nk, out_elbo,
@@ -1414,13 +1433,14 @@ int32_t scprism_gibbs_shared_f64(
 
 int32_t scprism_gibbs_tumor_f32(
     const float* x_ng, const float* psi_mal_ng, const float* psi_env_kg,
+    const float* theta_init_nk,
     int32_t n_samples, int32_t g_cnt, int32_t k_env, int32_t sampler,
     int32_t max_iter, int32_t burn_in, int32_t thinning, double inv_ret,
     double alpha, uint64_t base_seed, double* out_theta_nk,
     double* out_theta_cv_nk, void* stream
 ) {
     return scprism_cuda::launch_gibbs_tumor<float>(
-        x_ng, psi_mal_ng, psi_env_kg, n_samples, g_cnt, k_env, sampler,
+        x_ng, psi_mal_ng, psi_env_kg, theta_init_nk, n_samples, g_cnt, k_env, sampler,
         max_iter, burn_in, thinning, inv_ret, alpha, base_seed,
         out_theta_nk, out_theta_cv_nk, reinterpret_cast<cudaStream_t>(stream)
     );
@@ -1428,13 +1448,14 @@ int32_t scprism_gibbs_tumor_f32(
 
 int32_t scprism_gibbs_tumor_f64(
     const double* x_ng, const double* psi_mal_ng, const double* psi_env_kg,
+    const double* theta_init_nk,
     int32_t n_samples, int32_t g_cnt, int32_t k_env, int32_t sampler,
     int32_t max_iter, int32_t burn_in, int32_t thinning, double inv_ret,
     double alpha, uint64_t base_seed, double* out_theta_nk,
     double* out_theta_cv_nk, void* stream
 ) {
     return scprism_cuda::launch_gibbs_tumor<double>(
-        x_ng, psi_mal_ng, psi_env_kg, n_samples, g_cnt, k_env, sampler,
+        x_ng, psi_mal_ng, psi_env_kg, theta_init_nk, n_samples, g_cnt, k_env, sampler,
         max_iter, burn_in, thinning, inv_ret, alpha, base_seed,
         out_theta_nk, out_theta_cv_nk, reinterpret_cast<cudaStream_t>(stream)
     );
@@ -1527,6 +1548,7 @@ void py_gibbs_shared(
     c10::optional<torch::Tensor> col_map,
     c10::optional<torch::Tensor> theta_fixed,
     c10::optional<torch::Tensor> fixed_mask,
+    c10::optional<torch::Tensor> theta_init,
     int64_t m_out,
     int64_t z_mode,
     int64_t sampler,
@@ -1553,8 +1575,9 @@ void py_gibbs_shared(
     int32_t rc = 0;
     if (x.scalar_type() == torch::kFloat64) {
         const double* tf_ptr = theta_fixed.has_value() ? theta_fixed->data_ptr<double>() : nullptr;
+        const double* ti_ptr = theta_init.has_value() ? theta_init->data_ptr<double>() : nullptr;
         rc = scprism_gibbs_shared_f64(
-            x.data_ptr<double>(), phi.data_ptr<double>(), cm_ptr, tf_ptr, fm_ptr,
+            x.data_ptr<double>(), phi.data_ptr<double>(), cm_ptr, tf_ptr, fm_ptr, ti_ptr,
             n, g, k, static_cast<int32_t>(m_out), static_cast<int32_t>(z_mode),
             static_cast<int32_t>(sampler), static_cast<int32_t>(max_iter),
             static_cast<int32_t>(burn_in), static_cast<int32_t>(thinning),
@@ -1563,8 +1586,9 @@ void py_gibbs_shared(
         );
     } else {
         const float* tf_ptr = theta_fixed.has_value() ? theta_fixed->data_ptr<float>() : nullptr;
+        const float* ti_ptr = theta_init.has_value() ? theta_init->data_ptr<float>() : nullptr;
         rc = scprism_gibbs_shared_f32(
-            x.data_ptr<float>(), phi.data_ptr<float>(), cm_ptr, tf_ptr, fm_ptr,
+            x.data_ptr<float>(), phi.data_ptr<float>(), cm_ptr, tf_ptr, fm_ptr, ti_ptr,
             n, g, k, static_cast<int32_t>(m_out), static_cast<int32_t>(z_mode),
             static_cast<int32_t>(sampler), static_cast<int32_t>(max_iter),
             static_cast<int32_t>(burn_in), static_cast<int32_t>(thinning),
@@ -1579,6 +1603,7 @@ void py_gibbs_tumor(
     torch::Tensor x,
     torch::Tensor psi_mal,
     torch::Tensor psi_env,
+    c10::optional<torch::Tensor> theta_init,
     int64_t sampler,
     int64_t max_iter,
     int64_t burn_in,
@@ -1595,16 +1620,18 @@ void py_gibbs_tumor(
     int32_t k_env = static_cast<int32_t>(psi_env.size(0));
     int32_t rc = 0;
     if (x.scalar_type() == torch::kFloat64) {
+        const double* ti_ptr = theta_init.has_value() ? theta_init->data_ptr<double>() : nullptr;
         rc = scprism_gibbs_tumor_f64(
-            x.data_ptr<double>(), psi_mal.data_ptr<double>(), psi_env.data_ptr<double>(),
+            x.data_ptr<double>(), psi_mal.data_ptr<double>(), psi_env.data_ptr<double>(), ti_ptr,
             n, g, k_env, static_cast<int32_t>(sampler), static_cast<int32_t>(max_iter),
             static_cast<int32_t>(burn_in), static_cast<int32_t>(thinning), inv_ret,
             alpha, static_cast<uint64_t>(base_seed),
             out_theta.data_ptr<double>(), out_cv.data_ptr<double>(), stream
         );
     } else {
+        const float* ti_ptr = theta_init.has_value() ? theta_init->data_ptr<float>() : nullptr;
         rc = scprism_gibbs_tumor_f32(
-            x.data_ptr<float>(), psi_mal.data_ptr<float>(), psi_env.data_ptr<float>(),
+            x.data_ptr<float>(), psi_mal.data_ptr<float>(), psi_env.data_ptr<float>(), ti_ptr,
             n, g, k_env, static_cast<int32_t>(sampler), static_cast<int32_t>(max_iter),
             static_cast<int32_t>(burn_in), static_cast<int32_t>(thinning), inv_ret,
             alpha, static_cast<uint64_t>(base_seed),

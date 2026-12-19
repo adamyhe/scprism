@@ -73,6 +73,7 @@ def sample_joint_conditional_gibbs(
     rng: np.random.Generator,
     *,
     compute_elbo: bool = False,
+    theta_init: np.ndarray | None = None,
 ) -> SamplerResult:
     """Conditional Gibbs sampler with fixed theta entries.
 
@@ -94,7 +95,17 @@ def sample_joint_conditional_gibbs(
 
     theta_i = np.zeros(K, dtype=np.float64)
     theta_i[fixed_mask] = theta_fixed[fixed_mask]
-    theta_i[free_idx] = tau / len(free_idx)
+    if theta_init is not None:
+        ti = np.asarray(theta_init, dtype=np.float64)
+        free_sum = float(ti[free_idx].sum())
+        if tau <= 0.0:
+            theta_i[free_idx] = 0.0
+        elif free_sum > 0.0:
+            theta_i[free_idx] = ti[free_idx] * (tau / free_sum)
+        else:
+            theta_i[free_idx] = tau / len(free_idx)
+    else:
+        theta_i[free_idx] = tau / len(free_idx)
     Z_sum = np.zeros((G, K), dtype=np.float64)
     theta_sum = np.zeros(K, dtype=np.float64)
     theta2_sum = np.zeros(K, dtype=np.float64)
@@ -181,21 +192,16 @@ def run_all_joint_conditional(
     n_jobs: int = 1,
     progress: bool = False,
     compute_elbo: bool = False,
+    theta_init: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """Run an object's ``sample_joint_conditional`` over all samples."""
     batch = getattr(backend, "run_all_joint_conditional", None)
     if batch is not None:
+        extra: dict[str, object] = {}
         if compute_elbo and _accepts_kwarg(batch, "compute_elbo"):
-            return batch(
-                X,
-                phi,
-                options,
-                theta_fixed,
-                fixed_mask,
-                n_jobs=n_jobs,
-                progress=progress,
-                compute_elbo=True,
-            )
+            extra["compute_elbo"] = True
+        if theta_init is not None and _accepts_kwarg(batch, "theta_init"):
+            extra["theta_init"] = theta_init
         return batch(
             X,
             phi,
@@ -204,6 +210,7 @@ def run_all_joint_conditional(
             fixed_mask,
             n_jobs=n_jobs,
             progress=progress,
+            **extra,
         )
     if not hasattr(backend, "sample_joint_conditional"):
         raise NotImplementedError(
@@ -212,14 +219,19 @@ def run_all_joint_conditional(
     X = np.asarray(X, dtype=np.float64)
     theta_fixed = np.asarray(theta_fixed, dtype=np.float64)
     pass_elbo = compute_elbo and _accepts_kwarg(backend.sample_joint_conditional, "compute_elbo")  # type: ignore[attr-defined]
+    pass_ti = theta_init is not None and _accepts_kwarg(
+        backend.sample_joint_conditional, "theta_init"  # type: ignore[attr-defined]
+    )
 
     def _run_one(n: int) -> SamplerResult:
+        extra_one: dict[str, object] = {}
         if pass_elbo:
-            return backend.sample_joint_conditional(  # type: ignore[attr-defined]
-                X[n], phi, options, theta_fixed[n], fixed_mask, compute_elbo=True
-            )
+            extra_one["compute_elbo"] = True
+        if pass_ti:
+            assert theta_init is not None
+            extra_one["theta_init"] = theta_init[n]
         return backend.sample_joint_conditional(  # type: ignore[attr-defined]
-            X[n], phi, options, theta_fixed[n], fixed_mask
+            X[n], phi, options, theta_fixed[n], fixed_mask, **extra_one
         )
 
     results: list[SamplerResult] = Parallel(n_jobs=n_jobs, backend="loky")(

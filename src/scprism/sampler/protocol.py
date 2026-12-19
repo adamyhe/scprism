@@ -254,6 +254,67 @@ def validate_allocation_sampler(allocation_sampler: str) -> str:
     return allocation_sampler
 
 
+def prepare_theta_init(
+    theta_init: np.ndarray | None,
+    n_samples: int,
+    n_components: int,
+    *,
+    theta_fixed: np.ndarray | None = None,
+    fixed_mask: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Validate and normalize an optional initial ``theta`` matrix ``(N, K)`` for Gibbs.
+
+    Returns ``None`` when ``theta_init is None`` so callers take the default
+    uniform ``1 / K`` (or ``tau_n / K_free``) initialization. For conditional
+    chains, fixed entries are pinned to ``theta_fixed`` and free entries are
+    scaled to sum to ``tau_n = max(1 - sum_fixed, 0)``.
+    """
+    if theta_init is None:
+        return None
+    arr = np.asarray(theta_init, dtype=np.float64)
+    if arr.ndim == 1 and n_samples == 1 and arr.shape[0] == n_components:
+        arr = arr.reshape(1, n_components)
+    if arr.shape != (n_samples, n_components):
+        raise ValueError(
+            f"theta_init must have shape ({n_samples}, {n_components}), got {arr.shape}"
+        )
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("theta_init must contain only finite values")
+    if np.any(arr < 0.0):
+        raise ValueError("theta_init must be non-negative")
+
+    out = np.ascontiguousarray(arr.copy(), dtype=np.float64)
+    if fixed_mask is not None:
+        if theta_fixed is None:
+            raise ValueError("theta_fixed is required when fixed_mask is provided")
+        fm = np.asarray(fixed_mask, dtype=bool)
+        tf = np.asarray(theta_fixed, dtype=np.float64)
+        if tf.ndim == 1 and n_samples == 1:
+            tf = tf.reshape(1, n_components)
+        out[:, fm] = tf[:, fm]
+        free = ~fm
+        n_free = int(free.sum())
+        if n_free > 0:
+            tau = np.maximum(1.0 - out[:, fm].sum(axis=1), 0.0)
+            free_sum = out[:, free].sum(axis=1)
+            for n in range(n_samples):
+                if tau[n] <= 0.0:
+                    out[n, free] = 0.0
+                elif free_sum[n] > 0.0:
+                    out[n, free] *= tau[n] / free_sum[n]
+                else:
+                    out[n, free] = tau[n] / float(n_free)
+        return out
+
+    row_sums = out.sum(axis=1)
+    for n in range(n_samples):
+        if row_sums[n] > 0.0:
+            out[n, :] /= row_sums[n]
+        else:
+            out[n, :] = 1.0 / float(n_components)
+    return out
+
+
 class SamplerResult(NamedTuple):
     """Single-sample backend result.
 

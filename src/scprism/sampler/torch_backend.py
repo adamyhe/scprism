@@ -79,6 +79,7 @@ from .protocol import (
     dense_rows,
     normalize_deterministic_options,
     normalize_gibbs_options,
+    prepare_theta_init,
 )
 
 # Compatibility re-export surface for helpers split out into private modules.
@@ -413,12 +414,25 @@ class TorchGibbsBackend:
         options: InferenceOptions,
         *,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> SamplerResult:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
         self._seed(control)
         X = self._to(X_n).unsqueeze(0)  # (1, G)
         phi_t = self._to(phi)
+        ti_np = (
+            prepare_theta_init(
+                np.asarray(theta_init, dtype=np.float64)[None, :]
+                if np.asarray(theta_init).ndim == 1
+                else theta_init,
+                1,
+                phi.shape[0],
+            )
+            if theta_init is not None
+            else None
+        )
+        ti_t = self._to(ti_np) if ti_np is not None else None
         if self._use_cuda_ext and cuda_ext_shape_supported(phi.shape[0]):
             Z, theta, theta_cv, elbo = cuda_gibbs_shared(
                 X,
@@ -429,6 +443,7 @@ class TorchGibbsBackend:
                 control.alpha,
                 use_poisson=(allocation_sampler == "poisson"),
                 accumulate_z=True,
+                theta_init=ti_t,
                 compute_elbo=compute_elbo,
             )
             assert Z is not None
@@ -442,6 +457,7 @@ class TorchGibbsBackend:
                 control.alpha,
                 allocation_sampler == "poisson",
                 compute_elbo=compute_elbo,
+                theta_init=ti_t,
             )
         return SamplerResult(
             Z=Z.squeeze(0).cpu().numpy().astype(np.float64),
@@ -456,6 +472,8 @@ class TorchGibbsBackend:
         X_n: np.ndarray,
         phi: np.ndarray,
         options: InferenceOptions,
+        *,
+        theta_init: np.ndarray | None = None,
     ) -> SamplerResult:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
@@ -463,6 +481,18 @@ class TorchGibbsBackend:
         X = self._to(X_n).unsqueeze(0)  # (1, G)
         phi_t = self._to(phi)
         G, K = phi.shape[1], phi.shape[0]
+        ti_np = (
+            prepare_theta_init(
+                np.asarray(theta_init, dtype=np.float64)[None, :]
+                if np.asarray(theta_init).ndim == 1
+                else theta_init,
+                1,
+                K,
+            )
+            if theta_init is not None
+            else None
+        )
+        ti_t = self._to(ti_np) if ti_np is not None else None
         if self._use_cuda_ext and cuda_ext_shape_supported(K):
             _, theta, theta_cv, _ = cuda_gibbs_shared(
                 X,
@@ -473,6 +503,7 @@ class TorchGibbsBackend:
                 control.alpha,
                 use_poisson=(allocation_sampler == "poisson"),
                 accumulate_z=False,
+                theta_init=ti_t,
             )
         else:
             theta, theta_cv = self._theta_fn(
@@ -483,6 +514,7 @@ class TorchGibbsBackend:
                 control.thinning,
                 control.alpha,
                 allocation_sampler == "poisson",
+                theta_init=ti_t,
             )
         return SamplerResult(
             Z=np.zeros((G, K), dtype=np.float64),
@@ -500,7 +532,13 @@ class TorchGibbsBackend:
         fixed_mask: np.ndarray,
         *,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> SamplerResult:
+        ti_2d = (
+            np.asarray(theta_init, dtype=np.float64)[None, :]
+            if theta_init is not None and np.asarray(theta_init).ndim == 1
+            else theta_init
+        )
         Z, theta, theta_cv, elbo = self.run_all_joint_conditional(
             np.asarray(X_n, dtype=np.float64)[None, :],
             phi,
@@ -509,6 +547,7 @@ class TorchGibbsBackend:
             fixed_mask,
             n_jobs=1,
             compute_elbo=compute_elbo,
+            theta_init=ti_2d,
         )
         return SamplerResult(
             Z=Z[0],
@@ -526,12 +565,14 @@ class TorchGibbsBackend:
         n_jobs: int = 1,
         progress: bool = False,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
         self._seed(control)  # once for the whole call, not per chunk
         N = X.shape[0]
         K, G = phi.shape
+        ti_all = prepare_theta_init(theta_init, N, K)
         phi_t = self._to(phi)
         itemsize = torch.finfo(self.dtype).bits // 8
         # Per-iteration working tensors (probs, Z_n, remaining, p_rem) at
@@ -551,6 +592,7 @@ class TorchGibbsBackend:
         elbo_total = 0.0
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
+            ti_t = self._to(ti_all[start:end]) if ti_all is not None else None
             if use_ext:
                 Z_c, theta_c, cv_c, elbo_c = cuda_gibbs_shared(
                     X_t,
@@ -561,6 +603,7 @@ class TorchGibbsBackend:
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
                     accumulate_z=True,
+                    theta_init=ti_t,
                     compute_elbo=compute_elbo,
                 )
                 assert Z_c is not None
@@ -577,6 +620,7 @@ class TorchGibbsBackend:
                     use_poisson=(allocation_sampler == "poisson"),
                     return_ntg_fp64=True,
                     compute_elbo=compute_elbo,
+                    theta_init=ti_t,
                 )
                 _copy_ntg_to_ngk(Z_ntg, Z_out, start)
                 del Z_ntg
@@ -590,6 +634,7 @@ class TorchGibbsBackend:
                     control.alpha,
                     allocation_sampler == "poisson",
                     compute_elbo=compute_elbo,
+                    theta_init=ti_t,
                 )
                 Z_out[start:end] = Z_c.cpu().numpy()
                 del Z_c
@@ -609,6 +654,7 @@ class TorchGibbsBackend:
         n_jobs: int = 1,
         progress: bool = False,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Joint Gibbs accumulating cell-type ``Z`` ``(N, G, T)`` directly.
 
@@ -622,6 +668,7 @@ class TorchGibbsBackend:
         self._seed(control)
         N = X.shape[0]
         K, G = phi.shape
+        ti_all = prepare_theta_init(theta_init, N, K)
         phi_t = self._to(phi)
         s2t_t = torch.as_tensor(state_to_type, dtype=torch.int32, device=self.device)
         itemsize = torch.finfo(self.dtype).bits // 8
@@ -642,6 +689,7 @@ class TorchGibbsBackend:
         elbo_total = 0.0
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
+            ti_t = self._to(ti_all[start:end]) if ti_all is not None else None
             if use_ext:
                 Z_c, theta_NK, theta_cv_NK, elbo_c = cuda_gibbs_shared(
                     X_t,
@@ -654,6 +702,7 @@ class TorchGibbsBackend:
                     accumulate_z=True,
                     state_to_type=s2t_t,
                     n_types=n_types,
+                    theta_init=ti_t,
                     compute_elbo=compute_elbo,
                 )
                 assert Z_c is not None
@@ -672,6 +721,7 @@ class TorchGibbsBackend:
                     use_poisson=(allocation_sampler == "poisson"),
                     return_ntg_fp64=True,
                     compute_elbo=compute_elbo,
+                    theta_init=ti_t,
                 )
                 _copy_ntg_to_ngk(Z_ntg, Z_out, start)
                 del Z_ntg
@@ -687,6 +737,7 @@ class TorchGibbsBackend:
                     state_to_type=s2t_t,
                     n_types=n_types,
                     compute_elbo=compute_elbo,
+                    theta_init=ti_t,
                 )
                 Z_out[start:end] = Z_c.cpu().numpy()
                 del Z_c
@@ -703,12 +754,14 @@ class TorchGibbsBackend:
         options: InferenceOptions,
         n_jobs: int = 1,
         progress: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
         self._seed(control)  # once for the whole call, not per chunk
         N = X.shape[0]
         K, G = phi.shape
+        ti_all = prepare_theta_init(theta_init, N, K)
         phi_t = self._to(phi)
         itemsize = torch.finfo(self.dtype).bits // 8
         # Theta-only keeps no (N, G, K) fp64 Z_sum accumulator; only probs
@@ -723,6 +776,7 @@ class TorchGibbsBackend:
 
         def _run_chunk(start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
             X_t = self._to(dense_rows(X, start, end))
+            ti_t = self._to(ti_all[start:end]) if ti_all is not None else None
             if use_ext:
                 _, theta_NK, theta_cv_NK, _ = cuda_gibbs_shared(
                     X_t,
@@ -733,6 +787,7 @@ class TorchGibbsBackend:
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
                     accumulate_z=False,
+                    theta_init=ti_t,
                 )
             else:
                 theta_NK, theta_cv_NK = self._theta_fn(
@@ -743,6 +798,7 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     allocation_sampler == "poisson",
+                    theta_init=ti_t,
                 )
             return (
                 theta_NK.cpu().numpy().astype(np.float64),
@@ -764,6 +820,7 @@ class TorchGibbsBackend:
         options: InferenceOptions,
         n_jobs: int = 1,
         progress: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Batched tumor-mode final theta pass, chunked over N.
 
@@ -793,6 +850,7 @@ class TorchGibbsBackend:
         N, G = mixture.shape
         K_env = psi_env.shape[0]
         K = K_env + 1
+        ti_all = prepare_theta_init(theta_init, N, K)
         psi_env_t = self._to(psi_env)  # (K_env, G), shared across chunks
         env_has_mass = psi_env_t.amax(dim=0) > 0  # (G,)
         env_all_pos = bool(env_has_mass.all())
@@ -815,6 +873,7 @@ class TorchGibbsBackend:
                 else self._to(dense_rows(mixture, start, end))
             )
             psi_mal_t = self._to(psi_mal[start:end])  # (n, G)
+            ti_t = self._to(ti_all[start:end]) if ti_all is not None else None
             if not env_all_pos:
                 nonzero = (psi_mal_t > 0) | env_has_mass  # (n, G)
                 X_t = torch.where(nonzero, X_t, 0.0)
@@ -828,6 +887,7 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
+                    theta_init=ti_t,
                 )
             elif self._use_triton:
                 theta_NK, theta_cv_NK = _gibbs_theta_tumor_batch_triton(
@@ -839,6 +899,7 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
+                    theta_init=ti_t,
                 )
             else:
                 phi_t = torch.cat(
@@ -853,6 +914,7 @@ class TorchGibbsBackend:
                     control.thinning,
                     control.alpha,
                     allocation_sampler == "poisson",
+                    theta_init=ti_t,
                 )
             return (
                 theta_NK.cpu().numpy().astype(np.float64),
@@ -876,14 +938,21 @@ class TorchGibbsBackend:
         n_jobs: int = 1,
         progress: bool = False,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         control = SimpleNamespace(**self.normalize_options(options))
         allocation_sampler = control.allocation_sampler
         self._seed(control)
+        N = X.shape[0]
+        K = phi.shape[0]
+        ti_all = prepare_theta_init(
+            theta_init, N, K, theta_fixed=theta_fixed, fixed_mask=fixed_mask
+        )
         X_t = self._to_cached(X, "X")
         phi_t = self._to(phi)
         theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
         fixed_mask_t = torch.as_tensor(fixed_mask, dtype=torch.bool, device=self.device)
+        ti_t = self._to(ti_all) if ti_all is not None else None
         if self._use_cuda_ext and cuda_ext_shape_supported(phi.shape[0]):
             _conditional_free_setup(X_t, phi_t, theta_fixed_t, fixed_mask_t)
             Z_NGK, theta_NK, theta_cv_NK, elbo = cuda_gibbs_shared(
@@ -897,6 +966,7 @@ class TorchGibbsBackend:
                 accumulate_z=True,
                 theta_fixed=theta_fixed_t,
                 fixed_mask=fixed_mask_t,
+                theta_init=ti_t,
                 compute_elbo=compute_elbo,
             )
             assert Z_NGK is not None
@@ -913,6 +983,7 @@ class TorchGibbsBackend:
                 allocation_sampler == "poisson",
                 use_triton=self._use_triton,
                 compute_elbo=compute_elbo,
+                theta_init=ti_t,
             )
         return (
             Z_NGK.cpu().numpy().astype(np.float64),
@@ -932,6 +1003,7 @@ class TorchGibbsBackend:
         n_jobs: int = 1,
         progress: bool = False,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Embedding E-step returning ``Z_gt`` ``(G, K)`` directly on device.
 
@@ -942,6 +1014,9 @@ class TorchGibbsBackend:
         self._seed(control)
         N, G = X.shape
         K = phi.shape[0]
+        ti_all = prepare_theta_init(
+            theta_init, N, K, theta_fixed=theta_fixed, fixed_mask=fixed_mask
+        )
         phi_t = self._to(phi)
         fixed_mask_t = torch.as_tensor(fixed_mask, dtype=torch.bool, device=self.device)
         itemsize = torch.finfo(self.dtype).bits // 8
@@ -955,6 +1030,7 @@ class TorchGibbsBackend:
         if chunk_size >= N:
             X_t = self._to_cached(X, "X")
             theta_fixed_t = self._to_cached(theta_fixed, "theta_fixed")
+            ti_t = self._to(ti_all) if ti_all is not None else None
             if use_ext:
                 _conditional_free_setup(X_t, phi_t, theta_fixed_t, fixed_mask_t)
                 Z_gt, theta_NK, theta_cv_NK, elbo = cuda_gibbs_shared(
@@ -969,6 +1045,7 @@ class TorchGibbsBackend:
                     z_gt_only=True,
                     theta_fixed=theta_fixed_t,
                     fixed_mask=fixed_mask_t,
+                    theta_init=ti_t,
                     compute_elbo=compute_elbo,
                 )
                 assert Z_gt is not None
@@ -984,6 +1061,7 @@ class TorchGibbsBackend:
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
                     compute_elbo=compute_elbo,
+                    theta_init=ti_t,
                 )
             else:
                 Z_NGK, theta_NK, theta_cv_NK, elbo = _gibbs_joint_conditional_batch(
@@ -998,6 +1076,7 @@ class TorchGibbsBackend:
                     allocation_sampler == "poisson",
                     use_triton=False,
                     compute_elbo=compute_elbo,
+                    theta_init=ti_t,
                 )
                 Z_gt = Z_NGK.sum(dim=0, dtype=torch.float64)
             return (
@@ -1014,6 +1093,7 @@ class TorchGibbsBackend:
         for start, end in _chunk_bounds(N, chunk_size):
             X_t = self._to(dense_rows(X, start, end))
             theta_fixed_t = self._to(theta_fixed[start:end])
+            ti_t = self._to(ti_all[start:end]) if ti_all is not None else None
             if use_ext:
                 _conditional_free_setup(X_t, phi_t, theta_fixed_t, fixed_mask_t)
                 Z_gt_c, theta_c, cv_c, elbo_c = cuda_gibbs_shared(
@@ -1028,6 +1108,7 @@ class TorchGibbsBackend:
                     z_gt_only=True,
                     theta_fixed=theta_fixed_t,
                     fixed_mask=fixed_mask_t,
+                    theta_init=ti_t,
                     compute_elbo=compute_elbo,
                 )
                 assert Z_gt_c is not None
@@ -1043,6 +1124,7 @@ class TorchGibbsBackend:
                     control.alpha,
                     use_poisson=(allocation_sampler == "poisson"),
                     compute_elbo=compute_elbo,
+                    theta_init=ti_t,
                 )
             else:
                 Z_NGK, theta_c, cv_c, elbo_c = _gibbs_joint_conditional_batch(
@@ -1057,6 +1139,7 @@ class TorchGibbsBackend:
                     allocation_sampler == "poisson",
                     use_triton=False,
                     compute_elbo=compute_elbo,
+                    theta_init=ti_t,
                 )
                 Z_gt_c = Z_NGK.sum(dim=0, dtype=torch.float64)
                 del Z_NGK

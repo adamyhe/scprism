@@ -35,6 +35,7 @@ from .protocol import (
     dense_chunk_bounds,
     dense_rows,
     normalize_gibbs_options,
+    prepare_theta_init,
 )
 
 
@@ -60,6 +61,7 @@ def _sample_joint_inner(
     phi: np.ndarray,
     options: InferenceOptions,
     rng: np.random.Generator,
+    theta_init: np.ndarray | None = None,
 ) -> SamplerResult:
     """Run one joint Gibbs chain for ``p(Z, theta | X_n, phi; alpha)``.
 
@@ -73,7 +75,11 @@ def _sample_joint_inner(
     n_retained = len(gibbs_idx)
     max_iter = max(gibbs_idx) + 1
 
-    theta_i = np.full(K, 1.0 / K)
+    theta_i = (
+        np.array(theta_init, dtype=np.float64, copy=True)
+        if theta_init is not None
+        else np.full(K, 1.0 / K)
+    )
     Z_sum = np.zeros((G, K))
     theta_sum = np.zeros(K)
     theta2_sum = np.zeros(K)
@@ -133,6 +139,7 @@ def _sample_theta_inner(
     phi: np.ndarray,
     options: InferenceOptions,
     rng: np.random.Generator,
+    theta_init: np.ndarray | None = None,
 ) -> SamplerResult:
     """Run one theta-only Gibbs chain.
 
@@ -146,7 +153,11 @@ def _sample_theta_inner(
     n_retained = len(gibbs_idx)
     max_iter = max(gibbs_idx) + 1
 
-    theta_i = np.full(K, 1.0 / K)
+    theta_i = (
+        np.array(theta_init, dtype=np.float64, copy=True)
+        if theta_init is not None
+        else np.full(K, 1.0 / K)
+    )
     theta_sum = np.zeros(K)
     theta2_sum = np.zeros(K)
 
@@ -235,8 +246,10 @@ class NumpyGibbsBackend:
         options: InferenceOptions,
         *,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> SamplerResult:
         normalized = self.normalize_options(options)
+        ti = prepare_theta_init(theta_init, 1, phi.shape[0])
         if self._use_numba:
             X_2d = np.asarray(X_n, dtype=np.float64)[np.newaxis, :]
             Z, theta, theta_cv, elbo = run_joint_numba(
@@ -244,24 +257,35 @@ class NumpyGibbsBackend:
                 phi,
                 n_jobs=1,
                 compute_elbo=compute_elbo,
+                theta_init=ti,
                 **_numba_kwargs(normalized),  # type: ignore[arg-type]
             )
             return SamplerResult(Z=Z[0], theta=theta[0], theta_cv=theta_cv[0], elbo_constant=elbo)
-        return _sample_joint_inner(X_n, phi, normalized, self._make_rng(normalized, 0))
+        return _sample_joint_inner(
+            X_n,
+            phi,
+            normalized,
+            self._make_rng(normalized, 0),
+            theta_init=ti[0] if ti is not None else None,
+        )
 
     def sample_theta_only(
         self,
         X_n: np.ndarray,
         phi: np.ndarray,
         options: InferenceOptions,
+        *,
+        theta_init: np.ndarray | None = None,
     ) -> SamplerResult:
         normalized = self.normalize_options(options)
+        ti = prepare_theta_init(theta_init, 1, phi.shape[0])
         if self._use_numba:
             X_2d = np.asarray(X_n, dtype=np.float64)[np.newaxis, :]
             theta, theta_cv = run_theta_only_numba(
                 X_2d,
                 phi,
                 n_jobs=1,
+                theta_init=ti,
                 **_numba_kwargs(normalized),  # type: ignore[arg-type]
             )
             K, G = phi.shape
@@ -271,7 +295,13 @@ class NumpyGibbsBackend:
                 theta_cv=theta_cv[0],
                 elbo_constant=0.0,
             )
-        return _sample_theta_inner(X_n, phi, normalized, self._make_rng(normalized, 0))
+        return _sample_theta_inner(
+            X_n,
+            phi,
+            normalized,
+            self._make_rng(normalized, 0),
+            theta_init=ti[0] if ti is not None else None,
+        )
 
     def sample_joint_conditional(
         self,
@@ -282,8 +312,12 @@ class NumpyGibbsBackend:
         fixed_mask: np.ndarray,
         *,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> SamplerResult:
         normalized = self.normalize_options(options)
+        ti = prepare_theta_init(
+            theta_init, 1, phi.shape[0], theta_fixed=theta_fixed, fixed_mask=fixed_mask
+        )
         if self._use_numba:
             X_2d = np.asarray(X_n, dtype=np.float64)[np.newaxis, :]
             tf_2d = np.asarray(theta_fixed, dtype=np.float64)[np.newaxis, :]
@@ -294,6 +328,7 @@ class NumpyGibbsBackend:
                 fixed_mask,
                 n_jobs=1,
                 compute_elbo=compute_elbo,
+                theta_init=ti,
                 **_numba_kwargs(normalized),  # type: ignore[arg-type]
             )
             return SamplerResult(Z=Z[0], theta=theta[0], theta_cv=theta_cv[0], elbo_constant=elbo)
@@ -305,6 +340,7 @@ class NumpyGibbsBackend:
             fixed_mask,
             self._make_rng(normalized, 0),
             compute_elbo=compute_elbo,
+            theta_init=ti[0] if ti is not None else None,
         )
 
     def run_all_joint_conditional(
@@ -317,8 +353,12 @@ class NumpyGibbsBackend:
         n_jobs: int = 1,
         progress: bool = False,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         normalized = self.normalize_options(options)
+        ti = prepare_theta_init(
+            theta_init, X.shape[0], phi.shape[0], theta_fixed=theta_fixed, fixed_mask=fixed_mask
+        )
         if self._use_numba:
             kw = _numba_kwargs(normalized)
             bounds = dense_chunk_bounds(X, itemsize=8)
@@ -337,6 +377,7 @@ class NumpyGibbsBackend:
                     n_jobs=n_jobs,
                     sample_offset=start,
                     compute_elbo=compute_elbo,
+                    theta_init=ti[start:end] if ti is not None else None,
                     **kw,  # type: ignore[arg-type]
                 )
                 Z_parts.append(Z_c)
@@ -361,6 +402,7 @@ class NumpyGibbsBackend:
                 fixed_mask,
                 self._make_rng(normalized, n),
                 compute_elbo=compute_elbo,
+                theta_init=ti[n] if ti is not None else None,
             )
 
         results: list[SamplerResult] = Parallel(n_jobs=n_jobs, backend="loky")(
@@ -389,9 +431,13 @@ class NumpyGibbsBackend:
         n_jobs: int = 1,
         progress: bool = False,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Conditional Gibbs returning reduced ``Z_gt`` ``(G, K)`` without ``(N, G, K)``."""
         normalized = self.normalize_options(options)
+        ti = prepare_theta_init(
+            theta_init, X.shape[0], phi.shape[0], theta_fixed=theta_fixed, fixed_mask=fixed_mask
+        )
         if not self._use_numba:
             Z, theta, theta_cv, elbo = self.run_all_joint_conditional(
                 X,
@@ -402,6 +448,7 @@ class NumpyGibbsBackend:
                 n_jobs=n_jobs,
                 progress=progress,
                 compute_elbo=compute_elbo,
+                theta_init=ti,
             )
             return Z.sum(axis=0), theta, theta_cv, elbo
         kw = _numba_kwargs(normalized)
@@ -421,6 +468,7 @@ class NumpyGibbsBackend:
                 n_jobs=n_jobs,
                 sample_offset=start,
                 compute_elbo=compute_elbo,
+                theta_init=ti[start:end] if ti is not None else None,
                 **kw,  # type: ignore[arg-type]
             )
             Z_gt_acc = Z_gt_c if Z_gt_acc is None else Z_gt_acc + Z_gt_c
@@ -445,8 +493,10 @@ class NumpyGibbsBackend:
         n_jobs: int = 1,
         progress: bool = False,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         normalized = self.normalize_options(options)
+        ti = prepare_theta_init(theta_init, X.shape[0], phi.shape[0])
         if self._use_numba:
             kw = _numba_kwargs(normalized)
             bounds = dense_chunk_bounds(X, itemsize=8)
@@ -463,6 +513,7 @@ class NumpyGibbsBackend:
                     n_jobs=n_jobs,
                     sample_offset=start,
                     compute_elbo=compute_elbo,
+                    theta_init=ti[start:end] if ti is not None else None,
                     **kw,  # type: ignore[arg-type]
                 )
                 Z_parts.append(Z_c)
@@ -482,7 +533,11 @@ class NumpyGibbsBackend:
 
         def _run_one(n: int) -> SamplerResult:
             return _sample_joint_inner(
-                dense_rows(X, n, n + 1)[0], phi, normalized, self._make_rng(normalized, n)
+                dense_rows(X, n, n + 1)[0],
+                phi,
+                normalized,
+                self._make_rng(normalized, n),
+                theta_init=ti[n] if ti is not None else None,
             )
 
         results: list[SamplerResult] = Parallel(n_jobs=n_jobs, backend="loky")(
@@ -509,6 +564,7 @@ class NumpyGibbsBackend:
         n_jobs: int = 1,
         progress: bool = False,
         compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """Joint Gibbs accumulating cell-type ``Z`` ``(N, G, n_types)`` directly."""
         if not self._use_numba:
@@ -516,6 +572,7 @@ class NumpyGibbsBackend:
                 "run_all_joint_merged is only supported when NumpyGibbsBackend(use_numba=True)"
             )
         normalized = self.normalize_options(options)
+        ti = prepare_theta_init(theta_init, X.shape[0], phi.shape[0])
         kw = _numba_kwargs(normalized)
         bounds = dense_chunk_bounds(X, itemsize=8)
         Z_parts: list[np.ndarray] = []
@@ -533,6 +590,7 @@ class NumpyGibbsBackend:
                 n_jobs=n_jobs,
                 sample_offset=start,
                 compute_elbo=compute_elbo,
+                theta_init=ti[start:end] if ti is not None else None,
                 **kw,  # type: ignore[arg-type]
             )
             Z_parts.append(Z_c)
@@ -555,8 +613,10 @@ class NumpyGibbsBackend:
         options: InferenceOptions,
         n_jobs: int = 1,
         progress: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         normalized = self.normalize_options(options)
+        ti = prepare_theta_init(theta_init, X.shape[0], phi.shape[0])
         if self._use_numba:
             kw = _numba_kwargs(normalized)
             bounds = dense_chunk_bounds(X, itemsize=8)
@@ -570,6 +630,7 @@ class NumpyGibbsBackend:
                     phi,
                     n_jobs=n_jobs,
                     sample_offset=start,
+                    theta_init=ti[start:end] if ti is not None else None,
                     **kw,  # type: ignore[arg-type]
                 )
                 th_parts.append(th_c)
@@ -582,7 +643,11 @@ class NumpyGibbsBackend:
 
         def _run_one(n: int) -> SamplerResult:
             return _sample_theta_inner(
-                dense_rows(X, n, n + 1)[0], phi, normalized, self._make_rng(normalized, n)
+                dense_rows(X, n, n + 1)[0],
+                phi,
+                normalized,
+                self._make_rng(normalized, n),
+                theta_init=ti[n] if ti is not None else None,
             )
 
         results: list[SamplerResult] = Parallel(n_jobs=n_jobs, backend="loky")(
@@ -604,9 +669,12 @@ class NumpyGibbsBackend:
         options: InferenceOptions,
         n_jobs: int = 1,
         progress: bool = False,
+        theta_init: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Batched tumor-mode final theta pass for ``[psi_mal[n]; psi_env]``."""
         normalized = self.normalize_options(options)
+        K_tum = psi_env.shape[0] + 1
+        ti = prepare_theta_init(theta_init, mixture.shape[0], K_tum)
         if self._use_numba:
             kw = _numba_kwargs(normalized)
             bounds = dense_chunk_bounds(mixture, itemsize=8)
@@ -621,6 +689,7 @@ class NumpyGibbsBackend:
                     psi_env,
                     n_jobs=n_jobs,
                     sample_offset=start,
+                    theta_init=ti[start:end] if ti is not None else None,
                     **kw,  # type: ignore[arg-type]
                 )
                 th_parts.append(th_c)
@@ -636,7 +705,11 @@ class NumpyGibbsBackend:
             nonzero = phi_n.max(axis=0) > 0
             row_n = dense_rows(mixture, n, n + 1)[0]
             return _sample_theta_inner(
-                row_n[nonzero], phi_n[:, nonzero], normalized, self._make_rng(normalized, n)
+                row_n[nonzero],
+                phi_n[:, nonzero],
+                normalized,
+                self._make_rng(normalized, n),
+                theta_init=ti[n] if ti is not None else None,
             )
 
         results: list[SamplerResult] = Parallel(n_jobs=n_jobs, backend="loky")(

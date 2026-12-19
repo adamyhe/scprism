@@ -221,6 +221,8 @@ def test_prism_and_scprism_method_workflow():
     assert np.isfinite(res_hybrid_default.posterior_theta_f.theta_cv).all()
 
     # Hybrid shortcut directly on Prism.run(..., method="instaprism", compute_cv=True)
+    # Warm-starts the Stage-3 Gibbs chain from the InstaPrism MAP estimate on psi
+    # and defaults to burn_in=50, chain_length=550, thinning=1 when omitted.
     res_shortcut = prism.run(
         method="instaprism",
         backend="numpy",
@@ -231,6 +233,7 @@ def test_prism_and_scprism_method_workflow():
     )
     assert res_shortcut.control_param["method_used"] == "instaprism"
     assert res_shortcut.control_param["compute_cv"] is True
+    assert res_shortcut.control_param["cv_warm_start"] is True
     assert res_shortcut.control_param["final_method_used"] == "bayesprism"
     assert res_shortcut.control_param["final_backend_used"] == "NumpyGibbsBackend"
     assert res_shortcut.posterior_theta_f is not None
@@ -238,15 +241,20 @@ def test_prism_and_scprism_method_workflow():
     np.testing.assert_allclose(
         res_shortcut.posterior_theta_f.theta,
         res_hybrid.posterior_theta_f.theta,
-        rtol=1e-12,
-        atol=1e-12,
+        rtol=0.15,
+        atol=0.05,
     )
-    np.testing.assert_allclose(
-        res_shortcut.posterior_theta_f.theta_cv,
-        res_hybrid.posterior_theta_f.theta_cv,
-        rtol=1e-12,
-        atol=1e-12,
+    res_shortcut_default = prism.run(
+        method="instaprism",
+        backend="numpy",
+        inference_options={"max_iter": 25},
+        optimization_options={"max_iter": 20},
+        compute_cv=True,
     )
+    assert res_shortcut_default.control_param["cv_warm_start"] is True
+    assert res_shortcut_default.control_param["cv_inference_options"]["chain_length"] == 550
+    assert res_shortcut_default.control_param["cv_inference_options"]["burn_in"] == 50
+    assert res_shortcut_default.control_param["cv_inference_options"]["thinning"] == 1
 
     with pytest.raises(ValueError, match="update_gibbs=True"):
         prism.run(method="instaprism", backend="numpy", update_gibbs=False, compute_cv=True)
