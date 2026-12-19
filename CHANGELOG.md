@@ -4,6 +4,16 @@ All notable changes to `scprism` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **MAP warm-starting (`theta_init`) for Gibbs sampling across all backends:**
+  - Added optional `theta_init` initialization (validated and normalized via `prepare_theta_init`) across `NumpyGibbsBackend` (Numba and pure-NumPy), `TorchGibbsBackend` (Triton GPU, eager PyTorch CPU/CUDA, and optional CUDA C++ extension in FP32/FP64) for all Gibbs modes (joint, merged-type, theta-only, tumor-mode, and conditional embedding).
+  - Hybrid `compute_cv=True` in both `Prism.run(method="instaprism", compute_cv=True)` and `SCPrism.learn_embedding(method="fixed_point", compute_cv=True)` now warm-starts the post-convergence Gibbs chain directly at the tightly converged fixed-point MAP estimate (`tol=1e-6, max_iter>=1000`) on the updated reference (`psi`) or converged tumor programs (`eta`), eliminating uniform-start burn-in and recording `control_param["cv_warm_start"] = True`.
+  - Default hybrid `compute_cv=True` Gibbs schedule updated to `burn_in=50, chain_length=550, thinning=1` (500 consecutive post-burn-in draws), matching standard 1,000-iteration uniform-start BayesPrism CV accuracy vs. 100,000-iteration ground truth while cutting hybrid TCGA-GBM wall time to **0.49 s** GPU / **23.6 s** CPU (13.3–13.5× faster than full Gibbs) for deconvolution and **1.32 s** GPU / **42.7 s** CPU (22.3× faster than 20-cycle GPU Gibbs) for embedding. Callers wanting ~27–28% tighter CVs at standard 1,000-iteration runtime can pass `cv_inference_options={"chain_length": 1000}` (keeping `burn_in=50, thinning=1`). Full `method="bayesprism"` / `method="gibbs"` retains uniform $1/K$ initialization for strict R parity.
+  - Extended `benchmarks/paper/bench_hybrid_cv.py` (B6) with 100,000-iteration ground-truth burn-in and CV convergence curves (`map_warmstart_convergence`) and Option B (`L=1000`) measurements.
+
 ## [0.3.0] - 2026-12-16
 
 Several of the GPU, sparse-CSR, and Gibbs optimizations in this release were inspired by [`rec3141/scprism-rs`](https://github.com/rec3141/scprism-rs) by [@rec3141](https://github.com/rec3141).

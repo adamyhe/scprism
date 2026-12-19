@@ -204,7 +204,7 @@ class _CudaExtHandle:
         for fn_name in ("scprism_gibbs_shared_f32", "scprism_gibbs_shared_f64"):
             fn = getattr(lib, fn_name)
             fn.argtypes = [
-                p, p, p, p, p,
+                p, p, p, p, p, p,
                 i32, i32, i32, i32, i32, i32, i32, i32, i32,
                 f64, f64, u64, i32,
                 p, p, p, p, p,
@@ -213,7 +213,7 @@ class _CudaExtHandle:
         for fn_name in ("scprism_gibbs_tumor_f32", "scprism_gibbs_tumor_f64"):
             fn = getattr(lib, fn_name)
             fn.argtypes = [
-                p, p, p,
+                p, p, p, p,
                 i32, i32, i32, i32, i32, i32, i32,
                 f64, f64, u64,
                 p, p, p,
@@ -379,6 +379,7 @@ def cuda_gibbs_shared(
     z_gt_only: bool = False,
     theta_fixed: "torch.Tensor | None" = None,
     fixed_mask: "torch.Tensor | None" = None,
+    theta_init: "torch.Tensor | None" = None,
     compute_elbo: bool = False,
 ) -> "tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, float]":
     """Single-launch warp-parallel Gibbs chain on shared ``phi`` (FP32 or FP64)."""
@@ -404,6 +405,11 @@ def cuda_gibbs_shared(
     fm_c = (
         fixed_mask.to(device=X.device, dtype=torch.uint8).contiguous()
         if fixed_mask is not None
+        else None
+    )
+    ti_c = (
+        theta_init.to(device=X.device, dtype=dtype).contiguous()
+        if theta_init is not None
         else None
     )
 
@@ -438,6 +444,7 @@ def cuda_gibbs_shared(
             col_map,
             tf_c,
             fm_c,
+            ti_c,
             m_out,
             z_mode,
             sampler,
@@ -466,6 +473,7 @@ def cuda_gibbs_shared(
             col_map.data_ptr() if col_map is not None else 0,
             tf_c.data_ptr() if tf_c is not None else 0,
             fm_c.data_ptr() if fm_c is not None else 0,
+            ti_c.data_ptr() if ti_c is not None else 0,
             N,
             G,
             K,
@@ -501,6 +509,7 @@ def cuda_gibbs_tumor(
     alpha: float,
     *,
     use_poisson: bool = False,
+    theta_init: "torch.Tensor | None" = None,
 ) -> "tuple[torch.Tensor, torch.Tensor]":
     """Single-launch warp-parallel tumor-mode theta-only Gibbs (FP32 or FP64)."""
     ext = load_cuda_ext(X.device)
@@ -512,6 +521,11 @@ def cuda_gibbs_tumor(
     X_c = X.contiguous()
     mal_c = psi_mal.to(dtype=dtype).contiguous()
     env_c = psi_env.to(dtype=dtype).contiguous()
+    ti_c = (
+        theta_init.to(device=X.device, dtype=dtype).contiguous()
+        if theta_init is not None
+        else None
+    )
     out_theta = torch.empty((N, K), device=X.device, dtype=torch.float64)
     out_cv = torch.empty((N, K), device=X.device, dtype=torch.float64)
     base_seed = _draw_base_seed()
@@ -522,6 +536,7 @@ def cuda_gibbs_tumor(
             X_c,
             mal_c,
             env_c,
+            ti_c,
             sampler,
             max_iter,
             int(burn_in),
@@ -543,6 +558,7 @@ def cuda_gibbs_tumor(
             X_c.data_ptr(),
             mal_c.data_ptr(),
             env_c.data_ptr(),
+            ti_c.data_ptr() if ti_c is not None else 0,
             N,
             G,
             K_env,

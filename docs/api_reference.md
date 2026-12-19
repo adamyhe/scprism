@@ -90,21 +90,29 @@ estimation** when `method="instaprism"` (requires `update_gibbs=True`):
 - Stages 1–2 run fast deterministic InstaPrism inference and MAP/MLE reference
   updating to solve for the updated reference (`psi`), avoiding the expensive
   `K_state`-component initial Markov chain.
-- Stage 3 switches directly to a single BayesPrism Gibbs pass on the matching
-  compute backend (`torch_cuda` -> `TorchGibbsBackend` with Triton kernels,
-  `numpy` -> fused Numba CPU Gibbs, `torch_mps` -> Numba CPU Gibbs) to emit
-  both final cell-type fractions (`posterior_theta_f.theta`) and posterior
-  coefficients of variation (`posterior_theta_f.theta_cv`).
-- Pass `cv_inference_options` (a Gibbs option dict such as
-  `dict(chain_length=1000, burn_in=500, thinning=2, seed=123, allocation_sampler="exact")`)
-  to customize the Stage 3 Gibbs chain; otherwise standard BayesPrism defaults
-  are used.
+- Stage 3 first solves the fixed-point MAP estimate on `psi` (to tight
+  tolerance `tol=1e-6`, up to `max_iter=1000`), then initializes a single
+  BayesPrism Gibbs pass directly at that MAP estimate on the matching compute
+  backend (`torch_cuda` -> `TorchGibbsBackend` with Triton kernels, `numpy` ->
+  fused Numba CPU Gibbs, `torch_mps` -> Numba CPU Gibbs) to emit both final
+  cell-type fractions (`posterior_theta_f.theta`) and posterior coefficients of
+  variation (`posterior_theta_f.theta_cv`).
+- Because the fixed-point solution is the MAP estimate of the log-concave
+  unimodal posterior under a uniform Dirichlet prior (`alpha=1`), warm-starting
+  eliminates the long uniform-start burn-in and defaults to
+  `burn_in=50, chain_length=550, thinning=1` (500 consecutive post-burn-in
+  draws, ~1.8× fewer iterations than standard 1,000-iteration uniform-start
+  Gibbs while matching its CV accuracy). Pass `cv_inference_options` to
+  override any key — for example,
+  `cv_inference_options={"chain_length": 1000}` (keeping `burn_in=50,
+  thinning=1`) gives ~27% lower CV relative error than standard
+  1,000-iteration uniform-start BayesPrism at the same runtime.
 - When `method="bayesprism"`, Stage 3 already runs Gibbs and emits `theta_cv`,
   so `compute_cv=True` is a no-op unless `cv_inference_options` is supplied to
-  override the Stage 3 Gibbs settings.
+  override the Stage 3 Gibbs settings (without MAP warm-starting).
 - In hybrid mode, `res.control_param` records `"compute_cv": True`,
-  `"final_method_used": "bayesprism"`, `"final_backend_used"`, and
-  `"cv_inference_options"`.
+  `"cv_warm_start": True`, `"final_method_used": "bayesprism"`,
+  `"final_backend_used"`, and `"cv_inference_options"`.
 
 `keep_cell_state_z` controls whether the cell-state-resolution posterior `Z`
 (`posterior_initial_cell_state.Z`) is retained. It is off by default: that
@@ -483,10 +491,16 @@ for the equations and accuracy/speed benchmarks.
 **Hybrid uncertainty (`compute_cv=True`):** In conditional EM, `omega_cv` is
 the conditional posterior coefficient of variation of program weights given the
 converged program profiles `eta` and fixed non-malignant fractions `theta_env`.
-Setting `compute_cv=True` with `method="fixed_point"` runs a single
-post-convergence conditional Gibbs pass on the converged `eta` (using the
-matching compute backend, or Numba CPU Gibbs if `backend="torch_mps"`),
-recovering `omega_cv` ~15× faster than running full Gibbs inside every EM cycle.
+Setting `compute_cv=True` with `method="fixed_point"` solves the exact
+conditional fixed-point MAP on the final converged `eta` (`tol=1e-6`, up to
+`max_iter=1000`, leaving the returned `omega` untouched), then runs a single
+MAP-warm-started post-convergence conditional Gibbs pass on the matching
+compute backend (or Numba CPU Gibbs if `backend="torch_mps"`). Because
+warm-starting at the unimodal posterior mode eliminates uniform-start burn-in,
+`cv_inference_options` defaults to `burn_in=50, chain_length=550, thinning=1`
+(recovering `omega_cv` ~23× faster than 20-cycle GPU Gibbs MCEM at matching CV
+accuracy); pass `cv_inference_options={"chain_length": 1000}` for ~28% tighter
+CV estimates at the same runtime as a standard 1,000-iteration Gibbs pass.
 
 Important result semantics:
 
@@ -499,8 +513,8 @@ Important result semantics:
   `method="gibbs"`, and populated for `method="fixed_point"` when
   `compute_cv=True` (or `cv_inference_options` is passed).
 - `control_param` records `method_requested`, `method_used`, `backend_used`,
-  `compute_cv`, and (when hybrid CV ran) `cv_backend_used` and
-  `cv_inference_options`.
+  `compute_cv`, and (when hybrid CV ran) `cv_backend_used`,
+  `cv_inference_options`, and `cv_warm_start`.
 - `compute_elbo=True` records every cycle; a positive integer records at that
   interval.
 - `em_result` resumes from a previous embedding result while preserving its

@@ -48,10 +48,14 @@ NaN-filled unless `compute_cv=True` is enabled.
   8 CPU threads.
 - **Fast fractions + posterior uncertainty (`theta_cv` / `omega_cv`):**
   Pass `compute_cv=True` on `prism.run(method="instaprism", compute_cv=True)`
-  and `res.learn_embedding(method="fixed_point", compute_cv=True)`. Runs
-  7–15× faster than full Gibbs (~0.92 s deconvolution and ~2.1 s 20-cycle
-  embedding on a single GPU; ~44 s and ~76 s on 8 CPU threads) while matching
-  full Gibbs posterior CVs (`ρ = 0.993–0.9996`).
+  and `res.learn_embedding(method="fixed_point", compute_cv=True)`. Warm-starting
+  the final Gibbs chain at the converged fixed-point MAP estimate eliminates
+  uniform-start burn-in (`burn_in=50, chain_length=550, thinning=1` by
+  default), running 13–22× faster than full Gibbs (~0.49 s deconvolution and
+  ~1.32 s 20-cycle embedding on a single GPU; ~23.6 s and ~42.7 s on 8 CPU
+  threads) while matching full Gibbs posterior CVs (`ρ = 0.987–0.994`). Pass
+  `cv_inference_options={"chain_length": 1000}` for ~27–28% tighter CVs at the
+  same runtime as a standard 1,000-iteration Gibbs pass.
 - **Exact R BayesPrism parity or cell-state posterior distributions:**
   Use full `method="bayesprism"` with `allocation_sampler="exact"` (and
   `method="gibbs"` for embedding). On NVIDIA CUDA GPUs, fused Triton kernels
@@ -250,24 +254,41 @@ spends ~88% of deconvolution time sampling the `K_state`-component initial
 chain and ~95% of 20-cycle embedding time sampling transient EM cycles whose
 intermediate `eta^(t)` are discarded.
 
-Passing `compute_cv=True` unlocks a unified hybrid path across both workflows:
+Passing `compute_cv=True` unlocks a unified **MAP-warm-started hybrid path**
+across both workflows. Because the fixed-point solution on a fixed reference
+(`psi_hat` or `eta_hat`) solves for the MAP estimate of the log-concave
+unimodal posterior under a uniform Dirichlet prior (`alpha=1`), initializing
+the Gibbs chain directly at that tightly converged MAP estimate (`tol=1e-6`,
+up to `max_iter=1000`) places the chain in the stationary distribution on
+iteration 1 (`max|theta_1 - theta_GT| <= 3.6e-4` vs. `0.40–0.70` from uniform
+`1/K`). Because autocorrelation still limits effective sample size per post-burn-in
+draw, hybrid `compute_cv=True` defaults to `burn_in=50, chain_length=550,
+thinning=1` (500 consecutive draws, matching 1,000-iteration uniform-start
+BayesPrism CV accuracy vs. 100,000-iteration ground truth in ~1.8× fewer
+iterations). Callers who prefer higher precision at standard 1,000-iteration
+runtime can pass `cv_inference_options={"chain_length": 1000}` (keeping
+`burn_in=50, thinning=1`, 950 draws) to reduce CV relative error by ~27–28%.
 
 1. **Deconvolution (`prism.run(method="instaprism", compute_cv=True)`):**
    Stages 1–2 run fast deterministic InstaPrism and MAP/MLE reference updating,
-   then Stage 3 runs a single BayesPrism Gibbs pass to emit final `theta_f` and
-   `theta_cv`. On TCGA-GBM, this runs 7.2–7.7× faster than full Gibbs (0.92 s
-   on GPU, 44.5 s on 8 CPU threads) while closely matching full Gibbs
-   `theta_cv` (`ρ = 0.994` vs. R BayesPrism; independent-seed GPU `ρ = 0.996`,
-   median ratio `1.000`). Note that InstaPrism's positive reference offset
-   slightly shifts the updated `psi_hat` relative to full Gibbs
-   (`max|Δtheta_f| = 2.8e-3` vs. `3.5e-4` for full Gibbs).
+   then Stage 3 solves the fixed-point MAP on `psi_hat` and runs a single
+   MAP-warm-started BayesPrism Gibbs pass to emit final `theta_f` and
+   `theta_cv`. On TCGA-GBM, this runs 13.3–13.5× faster than full Gibbs
+   (0.49 s on GPU, 23.6 s on 8 CPU threads; 0.84 s on GPU with
+   `chain_length=1000`) while closely matching full Gibbs `theta_cv`
+   (`ρ = 0.994` vs. R BayesPrism; independent-seed GPU `ρ = 0.994`, median
+   ratio `1.000`). Note that InstaPrism's positive reference offset slightly
+   shifts the updated `psi_hat` relative to full Gibbs (`max|Δtheta_f| = 2.8e-3`
+   vs. `4.0e-4` for full Gibbs).
 2. **Tumor embedding (`res.learn_embedding(method="fixed_point", compute_cv=True)`):**
    Runs all EM cycles with the constrained fixed-point E-step to obtain
-   converged `eta_hat` and `omega`, then runs a single post-convergence
-   conditional Gibbs pass at `eta_hat` to emit `omega_cv`. On 20-cycle
-   TCGA-GBM embedding, this runs 15.3× faster than 20-cycle GPU Gibbs (2.10 s
-   vs. 32.2 s) and matches 20-cycle Gibbs `omega_cv` (independent-seed GPU
-   `ρ = 0.988`, median ratio `1.003`).
+   converged `eta_hat` and `omega`, solves the exact conditional fixed-point
+   MAP on the final `eta_hat` (leaving `omega` unchanged), and runs a single
+   MAP-warm-started post-convergence conditional Gibbs pass at `eta_hat` to
+   emit `omega_cv`. On 20-cycle TCGA-GBM embedding, this runs 22.3× faster
+   than 20-cycle GPU Gibbs (1.32 s vs. 29.4 s; 42.7 s on 8 CPU threads; 2.04 s
+   on GPU with `chain_length=1000`) and matches 20-cycle Gibbs `omega_cv`
+   (independent-seed GPU `ρ = 0.987`, median ratio `1.001`).
 
 As in BayesPrism Stage 3, both `theta_cv` and `omega_cv` quantify conditional
 posterior uncertainty given fixed updated profiles (and fixed `theta_env` for
