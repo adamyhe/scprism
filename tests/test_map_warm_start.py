@@ -324,3 +324,119 @@ def test_hybrid_compute_cv_defaults_and_option_b_override():
     assert emb_b.control_param["cv_inference_options"]["chain_length"] == 1000
     assert emb_b.control_param["cv_inference_options"]["burn_in"] == 50
     assert emb_b.control_param["cv_inference_options"]["thinning"] == 1
+
+
+def test_hybrid_compute_cv_non_tumor_and_sparse_csr():
+    """Verify MAP warm-start works for non-tumor RefPhi and sparse CSR mixtures."""
+    from scipy import sparse
+
+    rng = np.random.default_rng(19)
+    G = 24
+    ref = np.zeros((4, G), dtype=np.float64)
+    for k in range(4):
+        ref[k, k * 6 : (k + 1) * 6] = 200.0
+        ref[k] += 10.0
+    mix_dense = rng.poisson(
+        np.array(
+            [
+                0.7 * ref[0] + 0.1 * ref[1] + 0.1 * ref[2] + 0.1 * ref[3],
+                0.2 * ref[0] + 0.5 * ref[1] + 0.2 * ref[2] + 0.1 * ref[3],
+                0.1 * ref[0] + 0.2 * ref[1] + 0.3 * ref[2] + 0.4 * ref[3],
+            ]
+        )
+        * 5.0
+    ).astype(np.float64)
+    genes = [f"g{i}" for i in range(G)]
+
+    # 1. Non-tumor RefPhi mode
+    prism_nt = Prism.from_counts(
+        reference=ref,
+        cell_type_labels=["A", "A", "B", "C"],
+        cell_state_labels=["A1", "A2", "B1", "C1"],
+        mixture=mix_dense,
+        ref_gene_names=genes,
+        mixture_gene_names=genes,
+        sample_names=["s1", "s2", "s3"],
+        key=None,
+        outlier_cut=1.0,
+    )
+    res_nt = prism_nt.run(
+        method="instaprism",
+        backend="numpy",
+        inference_options={"max_iter": 40},
+        optimization_options={"max_iter": 20},
+        compute_cv=True,
+        cv_inference_options={"chain_length": 60, "burn_in": 10, "thinning": 1, "seed": 5},
+    )
+    assert res_nt.control_param["cv_warm_start"] is True
+    assert res_nt.posterior_theta_f is not None
+    assert np.isfinite(res_nt.posterior_theta_f.theta_cv).all()
+
+    # 2. Sparse CSR mixture in tumor mode + embedding
+    prism_sp = Prism.from_counts(
+        reference=sparse.csr_matrix(ref),
+        cell_type_labels=["tumor", "tumor", "immune", "stroma"],
+        cell_state_labels=["tum1", "tum2", "imm1", "str1"],
+        mixture=sparse.csr_matrix(mix_dense),
+        ref_gene_names=genes,
+        mixture_gene_names=genes,
+        sample_names=["s1", "s2", "s3"],
+        key="tumor",
+        outlier_cut=1.0,
+    )
+    res_sp = prism_sp.run(
+        method="instaprism",
+        backend="numpy",
+        inference_options={"max_iter": 40},
+        optimization_options={"max_iter": 20},
+        compute_cv=True,
+        cv_inference_options={"chain_length": 60, "burn_in": 10, "thinning": 1, "seed": 5},
+    )
+    assert res_sp.control_param["cv_warm_start"] is True
+    assert res_sp.posterior_theta_f is not None
+    assert np.isfinite(res_sp.posterior_theta_f.theta_cv).all()
+    eta_prior = np.vstack([ref[0] / ref[0].sum(), ref[1] / ref[1].sum()])
+    emb_sp = res_sp.learn_embedding(
+        eta_prior=eta_prior,
+        cycle=2,
+        method="fixed_point",
+        backend="numpy",
+        inference_options={"max_iter": 40},
+        optimization_options={"max_iter": 15},
+        compute_cv=True,
+        cv_inference_options={"chain_length": 60, "burn_in": 10, "thinning": 1, "seed": 5},
+    )
+    assert emb_sp.control_param["cv_warm_start"] is True
+    assert emb_sp.omega_cv is not None and np.isfinite(emb_sp.omega_cv).all()
+
+
+def test_large_k_sorted_order_theta_init():
+    """Verify K > 8 initial descending order sort with theta_init on Numba and Triton/CUDA-ext."""
+    rng = np.random.default_rng(123)
+    N, G, K = 3, 72, 12
+    base = np.full((K, G), 0.3, dtype=np.float64)
+    block = G // K
+    for k in range(K):
+        base[k, k * block : (k + 1) * block] += 1.5
+    phi = base / base.sum(axis=1, keepdims=True)
+    theta_true = np.full((N, K), 0.01, dtype=np.float64)
+    theta_true[0, 10] = 0.89
+    theta_true[1, 11] = 0.89
+    theta_true[2, 9] = 0.89
+    X = rng.poisson((theta_true @ phi) * 25_000.0).astype(np.float64)
+    opts = dict(chain_length=1, burn_in=0, thinning=1, alpha=1e-8, seed=11)
+
+    backends = [NumpyGibbsBackend(use_numba=True)]
+    if _TRITON_AVAILABLE:
+        backends.append(TorchGibbsBackend(device="cuda", use_triton=True, use_cuda_ext=False))
+    if _CUDA_EXT_READY:
+        backends.append(TorchGibbsBackend(device="cuda", use_cuda_ext=True))
+
+    for be in backends:
+        th_unif, _ = be.run_all_theta_only(X, phi, opts)
+        th_warm, _ = be.run_all_theta_only(X, phi, opts, theta_init=theta_true)
+        assert float(np.max(np.abs(th_warm - theta_true))) < 0.08
+        assert float(np.max(np.abs(th_warm - theta_true))) < (
+            float(np.max(np.abs(th_unif - theta_true))) * 0.4
+        )
+
