@@ -103,7 +103,7 @@ estimation** when `method="instaprism"` (requires `update_gibbs=True`):
   `burn_in=50, chain_length=550, thinning=1` (500 consecutive post-burn-in
   draws, ~1.8× fewer iterations than standard 1,000-iteration uniform-start
   Gibbs while matching its CV accuracy). Pass `cv_inference_options` to
-  override any key — for example,
+  override any key; for example,
   `cv_inference_options={"chain_length": 1000}` (keeping `burn_in=50,
   thinning=1`) gives ~27% lower CV relative error than standard
   1,000-iteration uniform-start BayesPrism at the same runtime.

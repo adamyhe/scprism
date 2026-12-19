@@ -307,10 +307,14 @@ def _run_map_warmstart_convergence(
     assert ref is not None and theta_f is not None
 
     n_total = prism.mixture.shape[0]
-    n_sub = min(8 if quick else 32, n_total)
     purity = theta_f.theta[:, 0]
-    order = np.argsort(purity)
-    sub_idx = order[np.linspace(0, n_total - 1, n_sub, dtype=int)]
+    if quick:
+        n_sub = min(8, n_total)
+        order = np.argsort(purity)
+        sub_idx = order[np.linspace(0, n_total - 1, n_sub, dtype=int)]
+    else:
+        n_sub = n_total
+        sub_idx = np.arange(n_total, dtype=int)
 
     gt_iters = 2_000 if quick else 100_000
     gt_burn = 400 if quick else 10_000
@@ -337,7 +341,7 @@ def _run_map_warmstart_convergence(
 
     print(
         f"[B6-warmstart] Running {gt_iters:,}-iter GT + {n_seeds}x{short_len} traces "
-        f"on N={n_sub} stratified tumors ...",
+        f"on N={n_sub} tumors ...",
         flush=True,
     )
 
