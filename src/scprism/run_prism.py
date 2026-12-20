@@ -201,8 +201,8 @@ def rebuild_cell_type_z(
     reference_for = _THETA_DETERMINES_Z.get(method)
     if reference_for is None:
         raise ValueError(
-            f"method {method!r} does not determine Z from theta, so it cannot be "
-            "rebuilt; re-run with keep_cell_state_z=True to retain it"
+            f"method {method!r} does not determine Z from theta, so cell-type Z cannot be "
+            "rebuilt; re-run with keep_cell_type_z=True to retain it"
         )
     from .sampler._allocation import expected_z_merged
 
@@ -240,11 +240,13 @@ def _control_param(
     optimization_options: Mapping[str, object],
     update_gibbs: bool,
     backend_resolution: _BackendResolution,
+    keep_cell_type_z: bool = True,
 ) -> dict[str, object]:
     control = {
         "inference_options": dict(inference_options),
         "optimization_options": dict(optimization_options),
         "update_gibbs": update_gibbs,
+        "keep_cell_type_z": bool(keep_cell_type_z),
         "method_requested": backend_resolution.method_requested,
         "method_used": backend_resolution.method_used,
         "backend_requested": backend_resolution.backend_requested,
@@ -520,6 +522,26 @@ def _expected_z_stats(
     )
 
 
+def _reduce_cell_state_z_to_stats(
+    Z_NGK: np.ndarray,
+    state_order: np.ndarray,
+    type_start: np.ndarray,
+    n_types: int,
+    mal_idx: int,
+) -> "tuple[np.ndarray, np.ndarray | None]":
+    """Collapse ``(N, G, K_state)`` directly into ``Z_gt`` ``(G, T)`` and optional ``Z_ng_mal``."""
+    Z_gk = Z_NGK.sum(axis=0)  # (G, K_state)
+    Z_gt = np.empty((Z_gk.shape[0], n_types), dtype=np.float64)
+    for t in range(n_types):
+        idxs = state_order[type_start[t] : type_start[t + 1]]
+        Z_gt[:, t] = Z_gk[:, idxs].sum(axis=1)
+    Z_ng_mal: np.ndarray | None = None
+    if mal_idx >= 0:
+        mal_idxs = state_order[type_start[mal_idx] : type_start[mal_idx + 1]]
+        Z_ng_mal = np.ascontiguousarray(Z_NGK[:, :, mal_idxs].sum(axis=2), dtype=np.float64)
+    return Z_gt, Z_ng_mal
+
+
 def _initial_posteriors(
     prism: Prism,
     backend_obj: SamplerBackend,
@@ -528,6 +550,7 @@ def _initial_posteriors(
     n_jobs: int,
     progress: bool,
     keep_cell_state_z: bool,
+    keep_cell_type_z: bool = True,
 ) -> "tuple[JointPost, JointPost]":
     """Run initial inference and return (cell-state, cell-type) posteriors.
 
@@ -582,9 +605,14 @@ def _initial_posteriors(
         Z_gt = None
         Z_ng_mal = None
         mal_idx = -1
+        run_merged_stats = getattr(backend_obj, "run_all_joint_merged_stats", None)
         run_merged = getattr(backend_obj, "run_all_joint_merged", None)
+        use_merged_stats = not keep_cell_state_z and not keep_cell_type_z and (
+            run_merged_stats is not None
+        )
         use_merged_joint = (
             not keep_cell_state_z
+            and keep_cell_type_z
             and run_merged is not None
             and bool(
                 getattr(
@@ -594,7 +622,29 @@ def _initial_posteriors(
                 )
             )
         )
-        if use_merged_joint:
+        if use_merged_stats:
+            assert run_merged_stats is not None
+            state_order, type_start, cell_types = merge_plan(
+                prism.phi_cell_state.cell_names, prism.map
+            )
+            state_to_type = np.empty(len(prism.phi_cell_state.cell_names), dtype=np.int32)
+            for t in range(len(cell_types)):
+                state_to_type[state_order[type_start[t] : type_start[t + 1]]] = t
+            mal_idx = cell_types.index(prism.key) if prism.key is not None else -1
+            Z_gt, Z_ng_mal, theta_NK, theta_cv_NK, elbo = run_merged_stats(
+                prism.mixture,
+                prism.phi_cell_state.phi,
+                inference_options,
+                state_to_type,
+                len(cell_types),
+                mal_idx=mal_idx,
+                n_jobs=n_jobs,
+                progress=progress,
+            )
+            Z_NGK = None
+            Z_merged = None
+        elif use_merged_joint:
+            assert run_merged is not None
             state_order, type_start, cell_types = merge_plan(
                 prism.phi_cell_state.cell_names, prism.map
             )
@@ -620,6 +670,14 @@ def _initial_posteriors(
                 progress=progress,
             )
             Z_merged = None
+            if not keep_cell_type_z:
+                state_order, type_start, cell_types = merge_plan(
+                    prism.phi_cell_state.cell_names, prism.map
+                )
+                mal_idx = cell_types.index(prism.key) if prism.key is not None else -1
+                Z_gt, Z_ng_mal = _reduce_cell_state_z_to_stats(
+                    Z_NGK, state_order, type_start, len(cell_types), mal_idx
+                )
 
     jp_cs = JointPost(
         Z=Z_NGK,
@@ -674,6 +732,7 @@ def run_prism(
     backend: str | None = None,
     progress: bool = False,
     keep_cell_state_z: bool = False,
+    keep_cell_type_z: bool = True,
     compute_cv: bool = False,
     cv_inference_options: Mapping[str, object] | None = None,
 ) -> SCPrism:
@@ -761,6 +820,19 @@ def run_prism(
         ``get_exp(..., state_or_type="state")``; cell-state *fractions*
         (``get_fraction(..., "state")``) come from theta and are always
         available.
+    keep_cell_type_z:
+        Retain the full ``(N, G, C)`` cell-type posterior ``Z`` in
+        ``posterior_initial_cell_type.Z`` under ``method="bayesprism"``
+        (default ``True``). Set to ``False`` on large cohorts (many samples and
+        cell types) to stream Stage-1 Gibbs allocations directly into the
+        ``(G, C)`` sufficient statistic ``Z_gt`` (plus ``(N, G)`` ``Z_ng_mal``
+        in tumor mode) without allocating ``(N, G, C)`` in host RAM or VRAM.
+        Reference updating (Stage 2), final ``theta`` / ``theta_cv`` (Stage 3),
+        and tumor embedding (``learn_embedding``) are unaffected; calling
+        ``get_exp(..., state_or_type="type")`` for non-malignant cell types
+        requires ``keep_cell_type_z=True`` under ``method="bayesprism"``
+        (under ``method="instaprism"``, ``Z`` is always reconstructed on demand
+        from ``theta`` regardless of this flag).
     compute_cv:
         When ``True`` with ``method="instaprism"`` (requires
         ``update_gibbs=True``), run Stages 1--2 with deterministic InstaPrism
@@ -858,6 +930,7 @@ def run_prism(
                 n_jobs=n_jobs,
                 progress=progress,
                 keep_cell_state_z=keep_cell_state_z,
+                keep_cell_type_z=keep_cell_type_z,
             )
         elif phase == "reference update":
             assert jp_ct is not None  # set by the initial-inference phase above
@@ -913,6 +986,7 @@ def run_prism(
         normalized_optimization,
         update_gibbs,
         backend_resolution,
+        keep_cell_type_z=keep_cell_type_z,
     )
     if final_resolution is not None:
         ctrl["compute_cv"] = True

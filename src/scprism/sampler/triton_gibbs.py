@@ -540,10 +540,12 @@ if _TRITON_AVAILABLE:
         total_ptr,
         znk_ptr,
         zsum_ptr,
+        zmal_ptr,
         state_to_type_ptr,
         G,
         K,
         T_OUT,
+        mal_idx,
         phi_stride_n,
         zsum_stride_n,
         zsum_stride_g,
@@ -551,6 +553,7 @@ if _TRITON_AVAILABLE:
         seed,
         RETAIN_MODE: tl.constexpr,
         MAP_TYPES: tl.constexpr,
+        SAVE_MAL: tl.constexpr,
         SEPARATE_MAL: tl.constexpr,
         HAS_TOTAL: tl.constexpr,
         BLOCK_G: tl.constexpr,
@@ -609,7 +612,13 @@ if _TRITON_AVAILABLE:
                             tl.store(zptr, old + d.to(tl.float64), mask=hit)
                         elif RETAIN_MODE == 2:
                             hit = gm & (d > 0.0)
-                            tl.atomic_add(zsum_ptr + k * G + g, d.to(tl.float64), mask=hit)
+                            dst_col = tl.load(state_to_type_ptr + k) if MAP_TYPES else k
+                            tl.atomic_add(zsum_ptr + dst_col * G + g, d.to(tl.float64), mask=hit)
+                            if SAVE_MAL:
+                                if dst_col == mal_idx:
+                                    mptr = zmal_ptr + row
+                                    old_m = tl.load(mptr, mask=hit, other=0.0)
+                                    tl.store(mptr, old_m + d.to(tl.float64), mask=hit)
 
     @triton.jit
     def _gibbs_z_kernel(
@@ -620,19 +629,22 @@ if _TRITON_AVAILABLE:
         x_ptr,  # (N, G) contiguous
         total_ptr,  # (N, G) precomputed sum_k phi[k, g] * theta[n, k] when HAS_TOTAL
         znk_ptr,  # (N, K) fp64, zeroed by the caller
-        zsum_ptr,  # (N, G, T_OUT) strided fp64 if RETAIN_MODE==1; (K, G) fp64 if RETAIN_MODE==2
+        zsum_ptr,  # (N, G, T_OUT) strided fp64 if RETAIN_MODE==1; (T_OUT, G) fp64 if RETAIN_MODE==2
+        zmal_ptr,  # (N, G) fp64 when SAVE_MAL else unused
         state_to_type_ptr,  # (K,) int32 when MAP_TYPES else unused
         elbo_lfact_ptr,  # (N,) fp64 when COMPUTE_ELBO else unused
         G,
         K,
         T_OUT,
+        mal_idx,
         phi_stride_n,  # 0 for a shared phi, K * G for per-sample
         zsum_stride_n,
         zsum_stride_g,
         zsum_stride_k,
         seed,
-        RETAIN_MODE: tl.constexpr,  # 0=none, 1=(N,G,T_OUT), 2=(K,G) atomic sum over N
+        RETAIN_MODE: tl.constexpr,  # 0=none, 1=(N,G,T_OUT), 2=(T_OUT,G) atomic sum over N
         MAP_TYPES: tl.constexpr,
+        SAVE_MAL: tl.constexpr,
         SEPARATE_MAL: tl.constexpr,
         HAS_TOTAL: tl.constexpr,
         SORTED: tl.constexpr,
@@ -699,7 +711,13 @@ if _TRITON_AVAILABLE:
                         tl.store(zptr, old + d.to(tl.float64), mask=hit)
                     elif RETAIN_MODE == 2:
                         hit = gm & (d > 0.0)
-                        tl.atomic_add(zsum_ptr + k * G + g, d.to(tl.float64), mask=hit)
+                        dst_col = tl.load(state_to_type_ptr + k) if MAP_TYPES else k
+                        tl.atomic_add(zsum_ptr + dst_col * G + g, d.to(tl.float64), mask=hit)
+                        if SAVE_MAL:
+                            if dst_col == mal_idx:
+                                mptr = zmal_ptr + row
+                                old_m = tl.load(mptr, mask=hit, other=0.0)
+                                tl.store(mptr, old_m + d.to(tl.float64), mask=hit)
                     if COMPUTE_ELBO:
                         gt1 = gm & (d > 1.0)
                         if tl.max(gt1.to(tl.int32), axis=0) > 0:
@@ -722,7 +740,13 @@ if _TRITON_AVAILABLE:
                 tl.store(zptr, old + rem.to(tl.float64), mask=hit)
             elif RETAIN_MODE == 2:
                 hit = gm & (rem > 0.0)
-                tl.atomic_add(zsum_ptr + last_k * G + g, rem.to(tl.float64), mask=hit)
+                dst_col = tl.load(state_to_type_ptr + last_k) if MAP_TYPES else last_k
+                tl.atomic_add(zsum_ptr + dst_col * G + g, rem.to(tl.float64), mask=hit)
+                if SAVE_MAL:
+                    if dst_col == mal_idx:
+                        mptr = zmal_ptr + row
+                        old_m = tl.load(mptr, mask=hit, other=0.0)
+                        tl.store(mptr, old_m + rem.to(tl.float64), mask=hit)
             if COMPUTE_ELBO:
                 gt1 = gm & (rem > 1.0)
                 if tl.max(gt1.to(tl.int32), axis=0) > 0:
@@ -743,6 +767,8 @@ def triton_gibbs_z(
     *,
     state_to_type: "torch.Tensor | None" = None,
     z_gt_mode: bool = False,
+    Z_mal: "torch.Tensor | None" = None,
+    mal_idx: int = -1,
     psi_mal: "torch.Tensor | None" = None,
     total: "torch.Tensor | None" = None,
     order: "torch.Tensor | None" = None,
@@ -757,10 +783,13 @@ def triton_gibbs_z(
     - default (``state_to_type=None, z_gt_mode=False``): adds ``Z_ngk`` into
       ``Z_sum`` of shape ``(N, G, K)`` fp64 (supports arbitrary strides, e.g.
       a coalesced ``(N, K, G).permute(0, 2, 1)`` view).
-    - ``state_to_type`` provided (``(K,)`` int32): accumulates directly into
-      merged cell-type ``Z_sum`` of shape ``(N, G, T)`` fp64.
+    - ``state_to_type`` provided (``(K,)`` int32) with ``z_gt_mode=False``:
+      accumulates directly into merged cell-type ``Z_sum`` of shape
+      ``(N, G, T)`` fp64.
     - ``z_gt_mode=True``: atomically adds ``sum_n Z_ngk`` into ``Z_sum`` of
-      shape ``(K, G)`` fp64 (coalesced along ``G``).
+      shape ``(T_OUT, G)`` fp64 (coalesced along ``G``), collapsing states via
+      ``state_to_type`` when provided, and optionally accumulating the
+      malignant slice ``(N, G)`` into ``Z_mal`` when ``mal_idx >= 0``.
 
     When ``psi_mal`` (``(N, G)``) is given, ``phi`` is the shared ``(K-1, G)``
     environment reference and row 0 is read directly from ``psi_mal`` without
@@ -782,16 +811,19 @@ def triton_gibbs_z(
         retain_mode = 0
         t_out = K
         map_types = False
+        save_mal = False
         zsum_stride_n = zsum_stride_g = zsum_stride_k = 0
     elif z_gt_mode:
         retain_mode = 2
-        t_out = K
-        map_types = False
+        map_types = state_to_type is not None
+        t_out = int(Z_sum.shape[0])
+        save_mal = Z_mal is not None and int(mal_idx) >= 0
         zsum_stride_n = zsum_stride_g = zsum_stride_k = 0
     else:
         retain_mode = 1
         map_types = state_to_type is not None
         t_out = int(Z_sum.shape[2]) if map_types else K
+        save_mal = False
         zsum_stride_n = int(Z_sum.stride(0))
         zsum_stride_g = int(Z_sum.stride(1))
         zsum_stride_k = int(Z_sum.stride(2))
@@ -805,10 +837,12 @@ def triton_gibbs_z(
             total if has_total else X,
             Z_nk,
             Z_sum if retain_mode > 0 else Z_nk,
+            Z_mal if save_mal else Z_nk,
             state_to_type if map_types else Z_nk,
             G,
             K,
             t_out,
+            int(mal_idx),
             phi_stride_n,
             zsum_stride_n,
             zsum_stride_g,
@@ -816,6 +850,7 @@ def triton_gibbs_z(
             _wrap_int64(seed),
             RETAIN_MODE=retain_mode,
             MAP_TYPES=map_types,
+            SAVE_MAL=save_mal,
             SEPARATE_MAL=separate_mal,
             HAS_TOTAL=has_total,
             BLOCK_G=_BLOCK_G,
@@ -832,11 +867,13 @@ def triton_gibbs_z(
             total if has_total else X,
             Z_nk,
             Z_sum if retain_mode > 0 else Z_nk,  # never dereferenced when RETAIN_MODE == 0
+            Z_mal if save_mal else Z_nk,
             state_to_type if map_types else Z_nk,
             elbo_lfact if compute_elbo else Z_nk,
             G,
             K,
             t_out,
+            int(mal_idx),
             phi_stride_n,
             zsum_stride_n,
             zsum_stride_g,
@@ -844,6 +881,7 @@ def triton_gibbs_z(
             _wrap_int64(seed),
             RETAIN_MODE=retain_mode,
             MAP_TYPES=map_types,
+            SAVE_MAL=save_mal,
             SEPARATE_MAL=separate_mal,
             HAS_TOTAL=has_total,
             SORTED=sorted_k,

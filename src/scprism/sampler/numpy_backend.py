@@ -23,6 +23,7 @@ from .numba_gibbs import (
     run_joint_conditional_numba,
     run_joint_conditional_stats_numba,
     run_joint_merged_numba,
+    run_joint_merged_stats_numba,
     run_joint_numba,
     run_theta_only_numba,
     run_theta_only_tumor_numba,
@@ -605,6 +606,133 @@ class NumpyGibbsBackend:
             np.concatenate(cv_parts, axis=0),
             elbo_total,
         )
+
+    def run_all_joint_merged_stats(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        state_to_type: np.ndarray,
+        n_types: int,
+        mal_idx: int = -1,
+        n_jobs: int = 1,
+        progress: bool = False,
+        compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, float]:
+        """Joint Gibbs accumulating cell-type ``Z_gt`` ``(G, n_types)`` (and optional
+        ``Z_ng_mal`` ``(N, G)`` when ``mal_idx >= 0``) without materializing ``(N, G, n_types)``.
+        """
+        normalized = self.normalize_options(options)
+        N = X.shape[0]
+        K, G = phi.shape
+        ti = prepare_theta_init(theta_init, N, K)
+        save_mal = int(mal_idx) >= 0
+
+        if self._use_numba:
+            kw = _numba_kwargs(normalized)
+            bounds = dense_chunk_bounds(X, itemsize=8)
+            Z_gt_acc: np.ndarray | None = None
+            Z_mal_parts: list[np.ndarray] = []
+            th_parts: list[np.ndarray] = []
+            cv_parts: list[np.ndarray] = []
+            elbo_total = 0.0
+            for start, end in progress_mod.iter_progress(
+                bounds, enabled=progress, total=len(bounds), desc="Gibbs samples"
+            ):
+                Z_gt_c, Z_mal_c, th_c, cv_c, elbo_c = run_joint_merged_stats_numba(
+                    dense_rows(X, start, end),
+                    phi,
+                    state_to_type,
+                    n_types,
+                    mal_idx=mal_idx,
+                    n_jobs=n_jobs,
+                    sample_offset=start,
+                    compute_elbo=compute_elbo,
+                    theta_init=ti[start:end] if ti is not None else None,
+                    **kw,  # type: ignore[arg-type]
+                )
+                Z_gt_acc = Z_gt_c if Z_gt_acc is None else Z_gt_acc + Z_gt_c
+                if save_mal and Z_mal_c is not None:
+                    Z_mal_parts.append(Z_mal_c)
+                th_parts.append(th_c)
+                cv_parts.append(cv_c)
+                elbo_total += elbo_c
+            if Z_gt_acc is None:
+                Z_gt_acc = np.zeros((G, n_types), dtype=np.float64)
+            Z_ng_mal = (
+                (
+                    Z_mal_parts[0]
+                    if len(Z_mal_parts) == 1
+                    else (
+                        np.concatenate(Z_mal_parts, axis=0)
+                        if Z_mal_parts
+                        else np.empty((0, G), dtype=np.float64)
+                    )
+                )
+                if save_mal
+                else None
+            )
+            if len(th_parts) == 1:
+                return Z_gt_acc, Z_ng_mal, th_parts[0], cv_parts[0], elbo_total
+            return (
+                Z_gt_acc,
+                Z_ng_mal,
+                np.concatenate(th_parts, axis=0) if th_parts else np.empty((0, K)),
+                np.concatenate(cv_parts, axis=0) if cv_parts else np.empty((0, K)),
+                elbo_total,
+            )
+
+        # Pure-NumPy fallback: reduce each sample's Z (G, K) into (G, n_types)
+        # in bounded batches so (N, G, n_types) is never allocated.
+        s2t = np.asarray(state_to_type, dtype=np.int64)
+        type_states = [np.flatnonzero(s2t == t) for t in range(n_types)]
+        Z_gt_out = np.zeros((G, n_types), dtype=np.float64)
+        Z_ng_mal_out = np.empty((N, G), dtype=np.float64) if save_mal else None
+        theta_out = np.empty((N, K), dtype=np.float64)
+        cv_out = np.empty((N, K), dtype=np.float64)
+        elbo_total = 0.0
+
+        def _run_one_merged(
+            n: int,
+        ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, float]:
+            res = _sample_joint_inner(
+                dense_rows(X, n, n + 1)[0],
+                phi,
+                normalized,
+                self._make_rng(normalized, n),
+                theta_init=ti[n] if ti is not None else None,
+            )
+            z_ct = np.empty((G, n_types), dtype=np.float64)
+            for t, idxs in enumerate(type_states):
+                z_ct[:, t] = res.Z[:, idxs].sum(axis=1) if idxs.size else 0.0
+            z_mal = z_ct[:, mal_idx].copy() if save_mal else None
+            return z_ct, z_mal, res.theta, res.theta_cv, float(res.elbo_constant)
+
+        # Process in modest batches so joblib never buffers N copies of (G, n_types).
+        batch_step = max(1, min(N, max(int(n_jobs), 1) * 4)) if N > 0 else 1
+        for start in progress_mod.iter_progress(
+            range(0, N, batch_step),
+            enabled=progress,
+            total=(N + batch_step - 1) // batch_step if N > 0 else 0,
+            desc="Gibbs samples",
+        ):
+            end = min(start + batch_step, N)
+            batch_res: list[
+                tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, float]
+            ] = Parallel(n_jobs=n_jobs, backend="loky")(
+                delayed(_run_one_merged)(n) for n in range(start, end)
+            )
+            for offset, (z_ct, z_mal, th, cv, elbo_n) in enumerate(batch_res):
+                n = start + offset
+                Z_gt_out += z_ct
+                if Z_ng_mal_out is not None and z_mal is not None:
+                    Z_ng_mal_out[n] = z_mal
+                theta_out[n] = th
+                cv_out[n] = cv
+                elbo_total += elbo_n
+
+        return Z_gt_out, Z_ng_mal_out, theta_out, cv_out, elbo_total
 
     def run_all_theta_only(
         self,

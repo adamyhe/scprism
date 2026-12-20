@@ -153,6 +153,7 @@ class Prism:
         backend: str | None = None,
         progress: bool = False,
         keep_cell_state_z: bool = False,
+        keep_cell_type_z: bool = True,
         compute_cv: bool = False,
         cv_inference_options: Mapping[str, object] | None = None,
     ) -> SCPrism:
@@ -166,6 +167,10 @@ class Prism:
         ``cv_inference_options={"chain_length": 1000}`` for ~26% tighter CVs at
         the same runtime as standard 1,000-iteration uniform-start Gibbs) to
         emit final posterior ``theta_cv``.
+
+        Set ``keep_cell_type_z=False`` on large-cohort ``method="bayesprism"``
+        runs to stream Stage-1 Gibbs allocations directly into ``Z_gt`` (and
+        ``Z_ng_mal`` in tumor mode) without allocating the ``(N, G, C)`` array.
         """
         from .run_prism import run_prism
 
@@ -179,6 +184,7 @@ class Prism:
             backend=backend,
             progress=progress,
             keep_cell_state_z=keep_cell_state_z,
+            keep_cell_type_z=keep_cell_type_z,
             compute_cv=compute_cv,
             cv_inference_options=cv_inference_options,
         )
@@ -264,7 +270,8 @@ class JointPost:
         if self.Z is None:
             raise ValueError(
                 "this posterior carries no Z block. For the cell-type level use "
-                "get_exp(..., state_or_type='type'), which rebuilds it; for the "
+                "get_exp(..., state_or_type='type') (or re-run with "
+                "run_prism(..., keep_cell_type_z=True) for BayesPrism Gibbs); for the "
                 "cell-state level re-run with run_prism(..., keep_cell_state_z=True)"
             )
         return self.Z

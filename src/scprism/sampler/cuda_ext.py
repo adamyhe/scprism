@@ -419,8 +419,8 @@ def cuda_gibbs_shared(
         out_z = None
     elif z_gt_only:
         z_mode = 2
-        m_out = K
-        out_z = torch.zeros((G, K), device=X.device, dtype=torch.float64)
+        m_out = int(n_types) if col_map is not None else K
+        out_z = torch.zeros((G, m_out), device=X.device, dtype=torch.float64)
     elif col_map is not None:
         z_mode = 1
         m_out = int(n_types)

@@ -1466,6 +1466,210 @@ def _run_batch_per_sample_z_parallel_nb(
 
 
 @numba.njit(cache=True)
+def _run_batch_merged_stats_serial_nb(
+    X_i64: np.ndarray,
+    X_f64: np.ndarray,
+    phi_kg: np.ndarray,
+    col_map: np.ndarray,
+    M_out: int,
+    mal_idx: int,
+    use_poisson: bool,
+    max_iter: int,
+    burn_in: int,
+    thinning: int,
+    inv_ret: float,
+    alpha: float,
+    inv_int: np.ndarray,
+    base_seed: np.uint64,
+    sample_offset: int,
+    Z_gt_out: np.ndarray,  # (G, M_out)
+    Z_ng_mal_out: np.ndarray,  # (N, G) if mal_idx >= 0 else (0, 0)
+    theta_out: np.ndarray,
+    theta_cv_out: np.ndarray,
+    compute_elbo: bool,
+    elbo_out: np.ndarray,
+    theta_init: np.ndarray,
+    has_theta_init: bool,
+) -> None:
+    N = X_f64.shape[0] if use_poisson else X_i64.shape[0]
+    G = phi_kg.shape[1]
+    empty_1d = np.empty(0, dtype=np.float64)
+    empty_bool = np.empty(0, dtype=np.bool_)
+    save_mal = mal_idx >= 0
+    Z_gt_acc = np.zeros((M_out, G), dtype=np.float64)
+    Z_acc = np.empty((M_out, G), dtype=np.float64) if save_mal else Z_gt_acc
+    for n in range(N):
+        if save_mal:
+            Z_acc[:, :] = 0.0
+        ti_n = theta_init[n] if has_theta_init else empty_1d
+        s_u64 = _sample_seed(base_seed, sample_offset + n)
+        if use_poisson:
+            _gibbs_poisson_sample_nb(
+                X_f64[n],
+                phi_kg,
+                empty_1d,
+                False,
+                col_map,
+                Z_acc,
+                True,
+                empty_1d,
+                empty_bool,
+                False,
+                max_iter,
+                burn_in,
+                thinning,
+                inv_ret,
+                alpha,
+                inv_int,
+                s_u64,
+                theta_out[n],
+                theta_cv_out[n],
+                ti_n,
+                has_theta_init,
+            )
+            elbo_out[n] = 0.0
+        else:
+            elbo_out[n] = _gibbs_exact_sample_nb(
+                X_i64[n],
+                phi_kg,
+                empty_1d,
+                False,
+                col_map,
+                Z_acc,
+                True,
+                empty_1d,
+                empty_bool,
+                False,
+                max_iter,
+                burn_in,
+                thinning,
+                inv_ret,
+                alpha,
+                inv_int,
+                s_u64,
+                theta_out[n],
+                theta_cv_out[n],
+                compute_elbo,
+                ti_n,
+                has_theta_init,
+            )
+        if save_mal:
+            for g in range(G):
+                Z_ng_mal_out[n, g] = Z_acc[mal_idx, g]
+            for c in range(M_out):
+                for g in range(G):
+                    Z_gt_acc[c, g] += Z_acc[c, g]
+    for c in range(M_out):
+        for g in range(G):
+            Z_gt_out[g, c] = Z_gt_acc[c, g]
+
+
+@numba.njit(parallel=True, cache=True)
+def _run_batch_merged_stats_parallel_nb(
+    X_i64: np.ndarray,
+    X_f64: np.ndarray,
+    phi_kg: np.ndarray,
+    col_map: np.ndarray,
+    M_out: int,
+    mal_idx: int,
+    use_poisson: bool,
+    max_iter: int,
+    burn_in: int,
+    thinning: int,
+    inv_ret: float,
+    alpha: float,
+    inv_int: np.ndarray,
+    base_seed: np.uint64,
+    sample_offset: int,
+    n_workers: int,
+    Z_gt_out: np.ndarray,  # (G, M_out)
+    Z_ng_mal_out: np.ndarray,  # (N, G) if mal_idx >= 0 else (0, 0)
+    theta_out: np.ndarray,
+    theta_cv_out: np.ndarray,
+    compute_elbo: bool,
+    elbo_out: np.ndarray,
+    theta_init: np.ndarray,
+    has_theta_init: bool,
+) -> None:
+    N = X_f64.shape[0] if use_poisson else X_i64.shape[0]
+    G = phi_kg.shape[1]
+    W = n_workers if n_workers < N else N
+    empty_1d = np.empty(0, dtype=np.float64)
+    empty_bool = np.empty(0, dtype=np.bool_)
+    save_mal = mal_idx >= 0
+    Z_workers = np.zeros((W, M_out, G), dtype=np.float64)
+    for wid in prange(W):
+        Z_gt_w = Z_workers[wid]
+        Z_acc = np.empty((M_out, G), dtype=np.float64) if save_mal else Z_gt_w
+        for n in range(wid, N, W):
+            if save_mal:
+                Z_acc[:, :] = 0.0
+            ti_n = theta_init[n] if has_theta_init else empty_1d
+            s_u64 = _sample_seed(base_seed, sample_offset + n)
+            if use_poisson:
+                _gibbs_poisson_sample_nb(
+                    X_f64[n],
+                    phi_kg,
+                    empty_1d,
+                    False,
+                    col_map,
+                    Z_acc,
+                    True,
+                    empty_1d,
+                    empty_bool,
+                    False,
+                    max_iter,
+                    burn_in,
+                    thinning,
+                    inv_ret,
+                    alpha,
+                    inv_int,
+                    s_u64,
+                    theta_out[n],
+                    theta_cv_out[n],
+                    ti_n,
+                    has_theta_init,
+                )
+                elbo_out[n] = 0.0
+            else:
+                elbo_out[n] = _gibbs_exact_sample_nb(
+                    X_i64[n],
+                    phi_kg,
+                    empty_1d,
+                    False,
+                    col_map,
+                    Z_acc,
+                    True,
+                    empty_1d,
+                    empty_bool,
+                    False,
+                    max_iter,
+                    burn_in,
+                    thinning,
+                    inv_ret,
+                    alpha,
+                    inv_int,
+                    s_u64,
+                    theta_out[n],
+                    theta_cv_out[n],
+                    compute_elbo,
+                    ti_n,
+                    has_theta_init,
+                )
+            if save_mal:
+                for g in range(G):
+                    Z_ng_mal_out[n, g] = Z_acc[mal_idx, g]
+                for c in range(M_out):
+                    for g in range(G):
+                        Z_gt_w[c, g] += Z_acc[c, g]
+    Z_gt_out[:, :] = 0.0
+    for wid in range(W):
+        for c in range(M_out):
+            for g in range(G):
+                Z_gt_out[g, c] += Z_workers[wid, c, g]
+
+
+@numba.njit(cache=True)
 def _run_batch_conditional_stats_serial_nb(
     X_i64: np.ndarray,
     X_f64: np.ndarray,
@@ -2054,6 +2258,118 @@ def run_joint_merged_numba(
             has_ti,
         )
     return Z_out, theta_out, theta_cv_out, float(elbo_out.sum()) if track_elbo else 0.0
+
+
+def run_joint_merged_stats_numba(
+    X: np.ndarray,
+    phi: np.ndarray,
+    state_to_type: np.ndarray,
+    n_types: int,
+    *,
+    mal_idx: int = -1,
+    chain_length: int,
+    burn_in: int,
+    thinning: int,
+    alpha: float,
+    use_poisson: bool,
+    seed: int | None,
+    n_jobs: int = 1,
+    sample_offset: int = 0,
+    compute_elbo: bool = False,
+    theta_init: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, float]:
+    """Run joint Gibbs accumulating cell-type ``Z_gt`` ``(G, n_types)`` directly.
+
+    When ``mal_idx >= 0``, also returns ``Z_ng_mal`` ``(N, G)`` for the
+    malignant cell type without ever materializing ``(N, G, n_types)``.
+    """
+    phi_kg = np.ascontiguousarray(phi, dtype=np.float64)
+    K, G = phi_kg.shape
+    N = X.shape[0]
+    save_mal = int(mal_idx) >= 0
+    if N == 0:
+        return (
+            np.zeros((G, n_types), dtype=np.float64),
+            np.empty((0, G), dtype=np.float64) if save_mal else None,
+            np.empty((0, K), dtype=np.float64),
+            np.empty((0, K), dtype=np.float64),
+            0.0,
+        )
+    max_iter, inv_ret = _chain_schedule(chain_length, burn_in, thinning)
+    X_i64, X_f64 = _prepare_counts(X, use_poisson=use_poisson)
+    col_map = np.ascontiguousarray(state_to_type, dtype=np.int32)
+    Z_gt_out = np.zeros((G, int(n_types)), dtype=np.float64)
+    Z_ng_mal_out = (
+        np.empty((N, G), dtype=np.float64) if save_mal else np.empty((0, 0), dtype=np.float64)
+    )
+    theta_out = np.empty((N, K), dtype=np.float64)
+    theta_cv_out = np.empty((N, K), dtype=np.float64)
+    elbo_out = np.zeros(N, dtype=np.float64)
+    ti_arr, has_ti = _pack_theta_init(theta_init)
+    base_seed = _normalize_seed(seed)
+    track_elbo = bool(compute_elbo and not use_poisson)
+
+    is_par, workers = _use_parallel(n_jobs, N)
+    if is_par:
+        _run_batch_merged_stats_parallel_nb(
+            X_i64,
+            X_f64,
+            phi_kg,
+            col_map,
+            int(n_types),
+            int(mal_idx),
+            use_poisson,
+            max_iter,
+            burn_in,
+            thinning,
+            inv_ret,
+            float(alpha),
+            _INV_INT,
+            base_seed,
+            int(sample_offset),
+            workers,
+            Z_gt_out,
+            Z_ng_mal_out,
+            theta_out,
+            theta_cv_out,
+            track_elbo,
+            elbo_out,
+            ti_arr,
+            has_ti,
+        )
+    else:
+        _run_batch_merged_stats_serial_nb(
+            X_i64,
+            X_f64,
+            phi_kg,
+            col_map,
+            int(n_types),
+            int(mal_idx),
+            use_poisson,
+            max_iter,
+            burn_in,
+            thinning,
+            inv_ret,
+            float(alpha),
+            _INV_INT,
+            base_seed,
+            int(sample_offset),
+            Z_gt_out,
+            Z_ng_mal_out,
+            theta_out,
+            theta_cv_out,
+            track_elbo,
+            elbo_out,
+            ti_arr,
+            has_ti,
+        )
+    return (
+        Z_gt_out,
+        Z_ng_mal_out if save_mal else None,
+        theta_out,
+        theta_cv_out,
+        float(elbo_out.sum()) if track_elbo else 0.0,
+    )
 
 
 def run_theta_only_numba(
