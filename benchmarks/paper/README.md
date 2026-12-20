@@ -13,6 +13,9 @@ Reproducible benchmark scripts backing the figures and tables in the `scprism` t
 | `bench_embedding.py` (B4) | `b4_embedding.json`, `b4_embedding_arrays.npz` | Tumor-program embedding (`learn_embedding`, `K=5`, `cycle=20`) wall time, E-step vs M-step split, VRAM, ELBO trajectory, tumor-mass conservation, and cross-method `omega`/`eta` concordance. |
 | `bench_ground_truth.py` (B5) | `b5_ground_truth.json`, `b5_ground_truth_arrays.npz` | Multi-regime pseudobulk ground-truth accuracy (non-tumor, heterogeneous tumor, low depth) and posterior uncertainty informativeness (`theta_cv` vs empirical error). |
 | `bench_hybrid_cv.py` (B6) | `b6_hybrid_cv.json`, `b6_hybrid_cv_arrays.npz` | Hybrid `compute_cv=True` deconvolution (`theta_cv`) and 20-cycle tumor-program embedding (`omega_cv`) wall time, VRAM, and posterior CV concordance vs. full Gibbs and R BayesPrism. |
+| `fetch_real_cohorts.py` | `data/real_benchmarks/manifest.json` | Reproducible open-access downloader and SHA-256 verifier for the GTEx v8 + Eraslan et al. (2022) snRNA-seq cohort and the TCGA-BRCA + Wu et al. (2021) + PanCanAtlas ABSOLUTE/PAM50 cohort. |
+| `bench_gtex_cohort.py` (B7) | `b7_gtex_cohort.json`, `b7_gtex_cohort_arrays.npz` | Real population-scale non-tumor benchmark: 209,126-nucleus Eraslan snRNA-seq sparse collapse (114 states / 44 types) + 4,288 site-matched GTEx v8 bulk samples, tissue-signature AUROC, 25 donor-tissue matched snRNA-seq pairs, and 4-fold leave-donor-out pseudobulks. |
+| `bench_brca_cohort.py` (B8) | `b8_brca_cohort.json`, `b8_brca_cohort_arrays.npz` | Real oncology cohort benchmark: 100,064-cell Wu et al. (2021) sparse collapse (29 states / 9 types) + 1,095 PAM50-labeled TCGA-BRCA primary tumors (+ 113 matched normals), DNA ABSOLUTE tumor purity validation (`n=1,046`), 5-fold leave-patient-out pseudobulks, and 20-cycle tumor-program embedding vs. PAM50 subtypes. |
 
 ## Usage
 
