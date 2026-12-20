@@ -340,6 +340,7 @@ def _time_deconv(
     n_jobs: int,
     repeats: int,
     seed: int = 123,
+    keep_cell_type_z: bool = True,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray | None]:
     times: list[float] = []
     vram_alloc: float | None = None
@@ -353,6 +354,7 @@ def _time_deconv(
             "n_jobs": n_jobs,
             "update_gibbs": True,
             "compute_cv": compute_cv,
+            "keep_cell_type_z": keep_cell_type_z,
             "optimization_options": {"max_iter": 500},
             "progress": False,
         }
@@ -391,6 +393,7 @@ def _time_deconv(
         "method": method,
         "backend": backend,
         "compute_cv": compute_cv,
+        "keep_cell_type_z": keep_cell_type_z,
         "n_jobs": n_jobs,
         "timing": summarize_times(times),
         "peak_vram_alloc_mb": vram_alloc,
@@ -400,7 +403,7 @@ def _time_deconv(
     }
     print(
         f"[B7] {label:24s}: {row['timing']['median_s']:7.3f} s "
-        f"(repeats={repeats}, VRAM={vram_alloc} MB)"
+        f"(repeats={repeats}, VRAM={vram_alloc} MB, RSS={row['peak_rss_mb']:.0f} MB)"
     )
     return row, theta_f, theta_cv
 
@@ -671,10 +674,10 @@ def main() -> None:
     parser.add_argument(
         "--gibbs-parity-per-tissue",
         type=int,
-        default=50,
+        default=0,
         help=(
-            "Stratified samples per tissue for full CUDA Gibbs parity "
-            "(default 50 -> N=400, ~2.3 GB RAM)"
+            "Optional stratified samples per tissue for full CUDA Gibbs "
+            "(default 0 = full cohort using keep_cell_type_z=False)"
         ),
     )
     parser.add_argument(
@@ -758,74 +761,102 @@ def main() -> None:
 
     th_bp_cu: np.ndarray | None = None
     cv_bp_cu: np.ndarray | None = None
+    th_hyb_parity: np.ndarray | None = None
+    cv_hyb_parity: np.ndarray | None = None
     parity_sub_idx: list[int] | None = None
     if not args.skip_full_gibbs:
-        # Stratified subset (50/tissue -> N=400, ~2.3 GB host RAM) so Stage-1 (N,G,C) is RAM-safe.
-        by_site: dict[str, list[int]] = {}
-        for i, s in enumerate(meta_cohort["sample_sites"]):
-            by_site.setdefault(s, []).append(i)
-        parity_sub_idx = []
-        for s in sorted(by_site):
-            parity_sub_idx.extend(by_site[s][: args.gibbs_parity_per_tissue])
-        sub_prism = Prism(
-            phi_cell_state=prism.phi_cell_state,
-            phi_cell_type=prism.phi_cell_type,
-            map=prism.map,
-            key=prism.key,
-            mixture=np.ascontiguousarray(prism.mixture[parity_sub_idx], dtype=np.float64),
-            sample_names=tuple(prism.sample_names[i] for i in parity_sub_idx),
-        )
-        r_bp_cu, th_bp_cu, cv_bp_cu = _time_deconv(
-            sub_prism,
-            label=f"bayesprism_exact_cuda_n{len(parity_sub_idx)}",
-            method="bayesprism",
-            backend="torch_cuda",
-            compute_cv=False,
-            n_jobs=args.n_jobs,
-            repeats=1,
-        )
-        r_bp_cu["n_samples_subset"] = len(parity_sub_idx)
-        rows.append(r_bp_cu)
-        arrays["bayesprism_exact_cuda_sub__idx"] = np.asarray(parity_sub_idx, dtype=np.int64)
-        arrays["bayesprism_exact_cuda_sub__theta_final"] = th_bp_cu
-        if cv_bp_cu is not None:
-            arrays["bayesprism_exact_cuda_sub__theta_cv"] = cv_bp_cu
-        # Run matched hybrid on the same 400-sample subset (exact same Stage-2 psi) for parity.
-        r_hyb_sub, th_hyb_sub, cv_hyb_sub = _time_deconv(
-            sub_prism,
-            label=f"hybrid_exact_cuda_n{len(parity_sub_idx)}",
-            method="instaprism",
-            backend="torch_cuda",
-            compute_cv=True,
-            n_jobs=args.n_jobs,
-            repeats=1,
-        )
-        r_hyb_sub["n_samples_subset"] = len(parity_sub_idx)
-        rows.append(r_hyb_sub)
-        arrays["hybrid_exact_cuda_sub__theta_final"] = th_hyb_sub
-        if cv_hyb_sub is not None:
-            arrays["hybrid_exact_cuda_sub__theta_cv"] = cv_hyb_sub
-        del sub_prism
-        gc.collect()
+        if args.gibbs_parity_per_tissue > 0:
+            by_site: dict[str, list[int]] = {}
+            for i, s in enumerate(meta_cohort["sample_sites"]):
+                by_site.setdefault(s, []).append(i)
+            parity_sub_idx = []
+            for s in sorted(by_site):
+                parity_sub_idx.extend(by_site[s][: args.gibbs_parity_per_tissue])
+            sub_prism = Prism(
+                phi_cell_state=prism.phi_cell_state,
+                phi_cell_type=prism.phi_cell_type,
+                map=prism.map,
+                key=prism.key,
+                mixture=np.ascontiguousarray(prism.mixture[parity_sub_idx], dtype=np.float64),
+                sample_names=tuple(prism.sample_names[i] for i in parity_sub_idx),
+            )
+            r_bp_cu, th_bp_cu, cv_bp_cu = _time_deconv(
+                sub_prism,
+                label=f"bayesprism_exact_cuda_n{len(parity_sub_idx)}",
+                method="bayesprism",
+                backend="torch_cuda",
+                compute_cv=False,
+                n_jobs=args.n_jobs,
+                repeats=1,
+                keep_cell_type_z=False,
+            )
+            r_bp_cu["n_samples_subset"] = len(parity_sub_idx)
+            rows.append(r_bp_cu)
+            arrays["bayesprism_exact_cuda_sub__idx"] = np.asarray(parity_sub_idx, dtype=np.int64)
+            arrays["bayesprism_exact_cuda_sub__theta_final"] = th_bp_cu
+            if cv_bp_cu is not None:
+                arrays["bayesprism_exact_cuda_sub__theta_cv"] = cv_bp_cu
+            r_hyb_sub, th_hyb_parity, cv_hyb_parity = _time_deconv(
+                sub_prism,
+                label=f"hybrid_exact_cuda_n{len(parity_sub_idx)}",
+                method="instaprism",
+                backend="torch_cuda",
+                compute_cv=True,
+                n_jobs=args.n_jobs,
+                repeats=1,
+            )
+            r_hyb_sub["n_samples_subset"] = len(parity_sub_idx)
+            rows.append(r_hyb_sub)
+            arrays["hybrid_exact_cuda_sub__theta_final"] = th_hyb_parity
+            if cv_hyb_parity is not None:
+                arrays["hybrid_exact_cuda_sub__theta_cv"] = cv_hyb_parity
+            del sub_prism
+            gc.collect()
+        else:
+            # Full cohort with streaming keep_cell_type_z=False (5.8 MB Z_gt vs 24.9 GB Z).
+            r_bp_cu, th_bp_cu, cv_bp_cu = _time_deconv(
+                prism,
+                label="bayesprism_exact_cuda",
+                method="bayesprism",
+                backend="torch_cuda",
+                compute_cv=False,
+                n_jobs=args.n_jobs,
+                repeats=1,
+                keep_cell_type_z=False,
+            )
+            rows.append(r_bp_cu)
+            arrays["bayesprism_exact_cuda__theta_final"] = th_bp_cu
+            if cv_bp_cu is not None:
+                arrays["bayesprism_exact_cuda__theta_cv"] = cv_bp_cu
+            th_hyb_parity = th_hyb_cu
+            cv_hyb_parity = cv_hyb_cu
 
     parity: dict[str, Any] = {
         "instaprism_cuda_vs_cpu": accuracy_metrics(th_ip_cu, th_cpu),
     }
-    if th_bp_cu is not None and parity_sub_idx is not None:
-        parity["full_gibbs_parity_n_samples"] = len(parity_sub_idx)
-        parity["instaprism_cuda_vs_full_gibbs_sub"] = accuracy_metrics(
-            th_ip_cu[parity_sub_idx], th_bp_cu
+    if th_bp_cu is not None and th_hyb_parity is not None:
+        if parity_sub_idx is not None:
+            n_par = len(parity_sub_idx)
+            ip_ref = th_ip_cu[parity_sub_idx]
+            suffix = "_sub"
+        else:
+            n_par = int(prism.mixture.shape[0])
+            ip_ref = th_ip_cu
+            suffix = ""
+        parity["full_gibbs_parity_n_samples"] = n_par
+        parity[f"instaprism_cuda_vs_full_gibbs{suffix}"] = accuracy_metrics(ip_ref, th_bp_cu)
+        parity[f"hybrid_cuda_vs_full_gibbs_theta{suffix}"] = accuracy_metrics(
+            th_hyb_parity, th_bp_cu
         )
-        parity["hybrid_cuda_vs_full_gibbs_theta_sub"] = accuracy_metrics(th_hyb_sub, th_bp_cu)
-        if cv_hyb_sub is not None and cv_bp_cu is not None:
-            parity["hybrid_cuda_vs_full_gibbs_cv_sub"] = {
-                "active_1e4": _cv_metrics(cv_hyb_sub, cv_bp_cu, th_bp_cu, 1e-4),
-                "substantial_005": _cv_metrics(cv_hyb_sub, cv_bp_cu, th_bp_cu, 0.05),
+        if cv_hyb_parity is not None and cv_bp_cu is not None:
+            parity[f"hybrid_cuda_vs_full_gibbs_cv{suffix}"] = {
+                "active_1e4": _cv_metrics(cv_hyb_parity, cv_bp_cu, th_bp_cu, 1e-4),
+                "substantial_005": _cv_metrics(cv_hyb_parity, cv_bp_cu, th_bp_cu, 0.05),
             }
-            p_th = parity["hybrid_cuda_vs_full_gibbs_theta_sub"]
-            p_cv = parity["hybrid_cuda_vs_full_gibbs_cv_sub"]
+            p_th = parity[f"hybrid_cuda_vs_full_gibbs_theta{suffix}"]
+            p_cv = parity[f"hybrid_cuda_vs_full_gibbs_cv{suffix}"]
             print(
-                f"[B7] Hybrid vs Full Gibbs (N={len(parity_sub_idx)}): "
+                f"[B7] Hybrid vs Full Gibbs (N={n_par}): "
                 f"theta r={p_th['pearson_r']:.6f}, "
                 f"CV active rho={p_cv['active_1e4']['spearman_rho']:.4f}, "
                 f"CV subst med_ratio={p_cv['substantial_005']['median_ratio']:.3f}"

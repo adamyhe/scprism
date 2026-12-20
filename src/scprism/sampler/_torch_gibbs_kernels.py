@@ -96,6 +96,8 @@ if _TORCH_AVAILABLE:
         state_to_type: "torch.Tensor | None" = None,
         n_types: int = 0,
         z_gt_only: bool = False,
+        z_mal_out: "torch.Tensor | None" = None,
+        mal_idx: int = -1,
         psi_mal: "torch.Tensor | None" = None,
         use_poisson: bool = False,
         return_ntg_fp64: bool = False,
@@ -164,7 +166,8 @@ if _TORCH_AVAILABLE:
         if not accumulate_z:
             Z_sum = None
         elif z_gt_only:
-            Z_sum = torch.zeros(K, G, device=device, dtype=sum_dtype)
+            out_k = int(n_types) if s2t_i32 is not None else K
+            Z_sum = torch.zeros(out_k, G, device=device, dtype=sum_dtype)
         elif s2t_i32 is not None:
             # Store (N, T, G) so retained writes along G are unit-stride coalesced.
             Z_sum_raw = torch.zeros(N, n_types, G, device=device, dtype=sum_dtype)
@@ -253,6 +256,8 @@ if _TORCH_AVAILABLE:
                 next(seeds),
                 state_to_type=s2t_i32,
                 z_gt_mode=z_gt_only,
+                Z_mal=z_mal_out if (retain and z_mal_out is not None) else None,
+                mal_idx=mal_idx,
                 psi_mal=psi_mal32,
                 total=total_buf,
                 order=order,
@@ -327,7 +332,9 @@ if _TORCH_AVAILABLE:
         if Z_sum is not None:
             if z_gt_only:
                 Z_sum.div_(n_retained)
-                Z_mean = Z_sum.T.contiguous()  # (G, K) fp64
+                Z_mean = Z_sum.T.contiguous()  # (G, K or n_types) fp64
+                if z_mal_out is not None:
+                    z_mal_out.div_(n_retained)
                 del Z_sum
             elif return_ntg_fp64:
                 assert Z_sum_raw is not None
@@ -379,6 +386,44 @@ if _TORCH_AVAILABLE:
         )
         assert Z_mean is not None
         return Z_mean, theta_mean, theta_cv, elbo
+
+    def _gibbs_joint_merged_stats_batch_triton(
+        X: "torch.Tensor",
+        phi: "torch.Tensor",
+        state_to_type: "torch.Tensor",
+        n_types: int,
+        mal_idx: int,
+        chain_length: int,
+        burn_in: int,
+        thinning: int,
+        alpha: float,
+        use_poisson: bool = False,
+        compute_elbo: bool = False,
+        theta_init: "torch.Tensor | None" = None,
+    ) -> "tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float]":
+        N, G = X.shape
+        z_mal = (
+            torch.zeros(N, G, device=X.device, dtype=torch.float64) if int(mal_idx) >= 0 else None
+        )
+        Z_gt, theta_mean, theta_cv, elbo = _fused_gibbs_chain(
+            X,
+            phi,
+            chain_length,
+            burn_in,
+            thinning,
+            alpha,
+            accumulate_z=True,
+            state_to_type=state_to_type,
+            n_types=n_types,
+            z_gt_only=True,
+            z_mal_out=z_mal,
+            mal_idx=int(mal_idx),
+            use_poisson=use_poisson,
+            compute_elbo=compute_elbo,
+            theta_init=theta_init,
+        )
+        assert Z_gt is not None
+        return Z_gt, z_mal, theta_mean, theta_cv, elbo
 
     def _gibbs_theta_tumor_batch_triton(
         X: "torch.Tensor",

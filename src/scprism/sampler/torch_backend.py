@@ -120,6 +120,7 @@ if _TORCH_AVAILABLE:
         _gibbs_joint_conditional_stats_batch_triton,
         _gibbs_joint_iteration,
         _gibbs_joint_merged_batch_triton,
+        _gibbs_joint_merged_stats_batch_triton,
         _gibbs_theta_batch,
         _gibbs_theta_tumor_batch_triton,
     )
@@ -745,6 +746,153 @@ class TorchGibbsBackend:
             cv_out[start:end] = theta_cv_NK.cpu().numpy()
             elbo_total += float(elbo_c)
         return Z_out, theta_out, cv_out, elbo_total
+
+    @torch.inference_mode()
+    def run_all_joint_merged_stats(
+        self,
+        X: np.ndarray,
+        phi: np.ndarray,
+        options: InferenceOptions,
+        state_to_type: np.ndarray,
+        n_types: int,
+        mal_idx: int = -1,
+        n_jobs: int = 1,
+        progress: bool = False,
+        compute_elbo: bool = False,
+        theta_init: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, float]:
+        """Joint Gibbs accumulating cell-type ``Z_gt`` ``(G, T)`` directly.
+
+        When ``mal_idx >= 0`` (tumor mode), also returns the malignant slice
+        ``Z_ng_mal`` ``(N, G)`` without ever allocating ``(N, G, T)`` in host
+        RAM (or in VRAM on the Triton / non-tumor CUDA-ext paths).
+        """
+        control = SimpleNamespace(**self.normalize_options(options))
+        allocation_sampler = control.allocation_sampler
+        self._seed(control)
+        N = X.shape[0]
+        K, G = phi.shape
+        save_mal = int(mal_idx) >= 0
+        if N == 0:
+            return (
+                np.zeros((G, n_types), dtype=np.float64),
+                np.empty((0, G), dtype=np.float64) if save_mal else None,
+                np.empty((0, K), dtype=np.float64),
+                np.empty((0, K), dtype=np.float64),
+                0.0,
+            )
+        ti_all = prepare_theta_init(theta_init, N, K)
+        phi_t = self._to(phi)
+        s2t_t = torch.as_tensor(state_to_type, dtype=torch.int32, device=self.device)
+        itemsize = torch.finfo(self.dtype).bits // 8
+        use_ext = self._use_cuda_ext and cuda_ext_shape_supported(K)
+        if self._use_triton:
+            # Triton RETAIN_MODE==2 writes directly to (n_types, G) + optional (n, G) Z_mal.
+            bytes_per_sample = (8.0 * G if save_mal else 0.0) + 2.0 * G * itemsize
+        elif use_ext:
+            if not save_mal:
+                bytes_per_sample = 2.0 * G * itemsize
+            else:
+                bytes_per_sample = 8.0 * float(n_types) * G + 2.0 * G * itemsize
+        else:
+            bytes_per_sample = (
+                2.0 * K * G * itemsize
+                + 8.0 * float(n_types) * G
+                + float(n_types) * G * itemsize
+            )
+        chunk_size = _static_chunk_size(control.chunk_size, self.device, N, bytes_per_sample)
+
+        Z_gt_acc = np.zeros((G, n_types), dtype=np.float64)
+        Z_ng_mal_out = np.empty((N, G), dtype=np.float64) if save_mal else None
+        theta_out = np.empty((N, K), dtype=np.float64)
+        cv_out = np.empty((N, K), dtype=np.float64)
+        elbo_total = 0.0
+        for start, end in _chunk_bounds(N, chunk_size):
+            X_t = self._to(dense_rows(X, start, end))
+            ti_t = self._to(ti_all[start:end]) if ti_all is not None else None
+            if use_ext:
+                if not save_mal:
+                    Z_gt_c, theta_NK, theta_cv_NK, elbo_c = cuda_gibbs_shared(
+                        X_t,
+                        phi_t,
+                        control.chain_length,
+                        control.burn_in,
+                        control.thinning,
+                        control.alpha,
+                        use_poisson=(allocation_sampler == "poisson"),
+                        accumulate_z=True,
+                        state_to_type=s2t_t,
+                        n_types=n_types,
+                        z_gt_only=True,
+                        theta_init=ti_t,
+                        compute_elbo=compute_elbo,
+                    )
+                    assert Z_gt_c is not None
+                    Z_gt_acc += Z_gt_c.cpu().numpy()
+                    del Z_gt_c
+                else:
+                    Z_c, theta_NK, theta_cv_NK, elbo_c = cuda_gibbs_shared(
+                        X_t,
+                        phi_t,
+                        control.chain_length,
+                        control.burn_in,
+                        control.thinning,
+                        control.alpha,
+                        use_poisson=(allocation_sampler == "poisson"),
+                        accumulate_z=True,
+                        state_to_type=s2t_t,
+                        n_types=n_types,
+                        theta_init=ti_t,
+                        compute_elbo=compute_elbo,
+                    )
+                    assert Z_c is not None and Z_ng_mal_out is not None
+                    Z_gt_acc += Z_c.sum(dim=0, dtype=torch.float64).cpu().numpy()
+                    Z_ng_mal_out[start:end] = Z_c[:, :, mal_idx].cpu().numpy()
+                    del Z_c
+            elif self._use_triton:
+                Z_gt_c, Z_mal_c, theta_NK, theta_cv_NK, elbo_c = (
+                    _gibbs_joint_merged_stats_batch_triton(
+                        X_t,
+                        phi_t,
+                        s2t_t,
+                        n_types,
+                        mal_idx,
+                        control.chain_length,
+                        control.burn_in,
+                        control.thinning,
+                        control.alpha,
+                        use_poisson=(allocation_sampler == "poisson"),
+                        compute_elbo=compute_elbo,
+                        theta_init=ti_t,
+                    )
+                )
+                Z_gt_acc += Z_gt_c.cpu().numpy()
+                del Z_gt_c
+                if Z_ng_mal_out is not None and Z_mal_c is not None:
+                    Z_ng_mal_out[start:end] = Z_mal_c.cpu().numpy()
+                    del Z_mal_c
+            else:
+                Z_c, theta_NK, theta_cv_NK, elbo_c = self._joint_fn(
+                    X_t,
+                    phi_t,
+                    control.chain_length,
+                    control.burn_in,
+                    control.thinning,
+                    control.alpha,
+                    allocation_sampler == "poisson",
+                    state_to_type=s2t_t,
+                    n_types=n_types,
+                    compute_elbo=compute_elbo,
+                    theta_init=ti_t,
+                )
+                Z_gt_acc += Z_c.sum(dim=0, dtype=torch.float64).cpu().numpy()
+                if Z_ng_mal_out is not None:
+                    Z_ng_mal_out[start:end] = Z_c[:, :, mal_idx].cpu().numpy()
+                del Z_c
+            theta_out[start:end] = theta_NK.cpu().numpy()
+            cv_out[start:end] = theta_cv_NK.cpu().numpy()
+            elbo_total += float(elbo_c)
+        return Z_gt_acc, Z_ng_mal_out, theta_out, cv_out, elbo_total
 
     @torch.inference_mode()
     def run_all_theta_only(
