@@ -4,7 +4,7 @@ message: >-
   InstaPrism papers whose methods it implements.
 type: software
 title: scprism
-version: 0.4.0
+version: 0.5.0
 abstract: >-
   scprism is a scalable, GPU-accelerated Python package for Bayesian cell type
   and gene expression deconvolution and tumor-program embedding from bulk

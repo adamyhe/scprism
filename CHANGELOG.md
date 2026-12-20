@@ -4,6 +4,17 @@ All notable changes to `scprism` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-20
+
+### Added
+
+- **Streaming cell-type sufficient-statistic accumulation for Gibbs sampling (`keep_cell_type_z=False`):**
+  - Added `keep_cell_type_z: bool = True` to `Prism.run()` and `run_prism()` (recorded in `control_param["keep_cell_type_z"]`). When set to `False` under `method="bayesprism"`, Stage-1 Gibbs streams cell-type allocations directly into `Z_gt` `(G, C)` (plus `Z_ng_mal` `(N, G)` in tumor mode) without materializing the `(N, G, C)` tensor in host RAM or GPU VRAM.
+  - Implemented `run_all_joint_merged_stats` across `NumpyGibbsBackend` (fused Numba CPU kernels and pure-NumPy fallback) and `TorchGibbsBackend` (extended Triton `RETAIN_MODE == 2` with `MAP_TYPES` + optional `SAVE_MAL`, CUDA C++ extension `z_gt_only` + `col_map`, and chunked eager PyTorch), yielding identical Stage-2 `reference_update`, Stage-3 `theta` / `theta_cv`, and downstream `update_theta()` / `learn_embedding()` outputs.
+  - On the 4,288-sample GTEx v8 cohort (`16,495` genes, `114` states, `44` cell types), `keep_cell_type_z=False` reduces Stage-1 Gibbs host allocation from **24.9 GB to 5.8 MB**, enabling full BayesPrism CUDA Gibbs on all 4,288 samples in **171.8 s** at **311 MB** peak VRAM.
+- **Reproducible population-scale & oncology real-cohort benchmarks (`benchmarks/paper/`):**
+  - Added `fetch_real_cohorts.py` (open-access downloader + SHA-256 manifest verifier), `bench_gtex_cohort.py` (B7: Eraslan et al. 2022 209,126-nucleus snRNA-seq sparse collapse + 4,288 GTEx v8 bulk samples, organ-signature AUROC, 4-fold leave-donor-out pseudobulks, and full-cohort 4,288-sample BayesPrism CUDA Gibbs parity), and `bench_brca_cohort.py` (B8: Wu et al. 2021 100,064-cell scRNA-seq sparse collapse + 1,095 PAM50-labeled TCGA-BRCA primary tumors and 113 matched normals, PanCanAtlas DNA ABSOLUTE purity validation, 5-fold leave-patient-out pseudobulks, and 20-cycle tumor-program embedding).
+
 ## [0.4.0] - 2026-12-18
 
 MAP warm-starting for hybrid Gibbs uncertainty estimation and its 100,000-iteration convergence validation were developed from the theoretical insight and benchmark design suggested by [@tinyi](https://github.com/tinyi) and [@wnattt](https://github.com/wnattt).

@@ -76,6 +76,7 @@ prism.run(
     backend=None,
     progress=False,
     keep_cell_state_z=False,
+    keep_cell_type_z=True,
     compute_cv=False,
     cv_inference_options=None,
 )
@@ -127,6 +128,19 @@ pass, or the returned result. Turn it on if you need
 `res.get_exp(..., state_or_type="state")`, which raises a message naming the flag
 otherwise. Cell-state *fractions* (`res.get_fraction(..., "state")`) come from
 theta and are always available.
+
+`keep_cell_type_z` (default `True`) controls whether `method="bayesprism"`
+retains the `(N, G, C)` cell-type posterior `Z` in
+`posterior_initial_cell_type.Z`. On large cohorts with many samples and cell
+types (for example, `N=4,288, G=16,495, C=44` requires 24.9 GB for `(N, G, C)`),
+set `keep_cell_type_z=False` to stream Stage-1 Gibbs allocations directly into
+the `(G, C)` sufficient statistic `Z_gt` (plus `(N, G)` `Z_ng_mal` in tumor
+mode) without allocating `(N, G, C)` in host RAM or VRAM. Reference updating
+(Stage 2), final `theta` / `theta_cv` (Stage 3), `update_theta()`, and
+`learn_embedding()` are unaffected; calling `get_exp(..., state_or_type="type")`
+for non-malignant cell types requires `keep_cell_type_z=True` under
+`method="bayesprism"` (under `method="instaprism"`, `Z` is always reconstructed
+on demand from `theta`).
 
 `method` accepts `"bayesprism"` or `"instaprism"`. `backend` selects the
 implementation within that method family: `"numpy"` by default, `"torch"` for
