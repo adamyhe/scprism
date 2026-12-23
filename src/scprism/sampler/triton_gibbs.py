@@ -455,6 +455,7 @@ if _TRITON_AVAILABLE:
         K_free,
         alpha,
         seed,
+        inv_ret_count,
         RETAIN: tl.constexpr,
         WRITE_ORDER: tl.constexpr,
         CONDITIONAL: tl.constexpr,
@@ -501,11 +502,13 @@ if _TRITON_AVAILABLE:
         tl.store(theta_ptr + off, th32, mask=km)
 
         if RETAIN:
-            th_ret = th32.to(tl.float64)
-            old_s = tl.load(th_sum_ptr + off, mask=km, other=0.0)
-            old_s2 = tl.load(th2_sum_ptr + off, mask=km, other=0.0)
-            tl.store(th_sum_ptr + off, old_s + th_ret, mask=km)
-            tl.store(th2_sum_ptr + off, old_s2 + th_ret * th_ret, mask=km)
+            old_m = tl.load(th_sum_ptr + off, mask=km, other=0.0)
+            old_m2 = tl.load(th2_sum_ptr + off, mask=km, other=0.0)
+            delta = th64 - old_m
+            new_m = old_m + delta * inv_ret_count
+            new_m2 = old_m2 + delta * (th64 - new_m)
+            tl.store(th_sum_ptr + off, new_m, mask=km)
+            tl.store(th2_sum_ptr + off, new_m2, mask=km)
             if COMPUTE_ELBO:
                 lf = tl.load(elbo_lfact_ptr + n).to(tl.float64)
                 tl.store(elbo_lfact_ptr + n, 0.0)
@@ -588,8 +591,10 @@ if _TRITON_AVAILABLE:
                     else:
                         phi_k = tl.load(phi_row + k * G, mask=gm, other=0.0).to(tl.float32)
                     total += phi_k * th
-        x_over_tot = tl.where(total > 0.0, tl.div_rn(x_val, tl.maximum(total, 1e-30)), 0.0)
-        if tl.max(x_over_tot, axis=0) <= 0.0:
+        safe_tot = tl.maximum(total, 1.1754944e-38)
+        use_fast_tot = total >= 1e-20
+        x_over_tot = tl.where(use_fast_tot, tl.div_rn(x_val, safe_tot), 0.0)
+        if tl.max(tl.where(total > 0.0, x_val, 0.0), axis=0) <= 0.0:
             return
         zbase = zsum_ptr + n * zsum_stride_n + g * zsum_stride_g
         key_n = seed + n * K * _KEY_STRIDE_C
@@ -604,7 +609,11 @@ if _TRITON_AVAILABLE:
                     ).to(tl.float32)
                 else:
                     phi_k = tl.load(phi_row + k * G, mask=gm, other=0.0).to(tl.float32)
-                lam = phi_k * (th * x_over_tot)
+                lam = tl.where(
+                    use_fast_tot,
+                    phi_k * (th * x_over_tot),
+                    tl.where(total > 0.0, tl.div_rn(phi_k * th, safe_tot) * x_val, 0.0),
+                )
                 if tl.max(lam, axis=0) > 0.0:
                     d = _poisson(lam, key_n + k * _KEY_STRIDE_C, g)
                     d_sum = tl.sum(d.to(tl.int64), axis=0)
@@ -704,7 +713,7 @@ if _TRITON_AVAILABLE:
                 else:
                     phi_k = tl.load(phi_row + k * G, mask=gm, other=0.0).to(tl.float32)
                 w = phi_k * th
-                pk = tl.minimum(tl.maximum(tl.div_rn(w, tl.maximum(p_rem, 1e-30)), 0.0), 1.0)
+                pk = tl.minimum(tl.maximum(tl.div_rn(w, tl.maximum(p_rem, 1.1754944e-38)), 0.0), 1.0)
                 d = _binomial(rem, pk, key_n + k * _KEY_STRIDE_C, g)
                 d_sum = tl.sum(d, axis=0)
                 if d_sum > 0.0:
@@ -906,6 +915,7 @@ def triton_dirichlet_step(
     seed: int,
     *,
     retain: bool,
+    ret_count: int = 1,
     order: "torch.Tensor | None" = None,
     fixed_mask: "torch.Tensor | None" = None,
     tau: "torch.Tensor | None" = None,
@@ -938,6 +948,7 @@ def triton_dirichlet_step(
         k_free if conditional else K,
         float(alpha),
         _wrap_int64(seed),
+        1.0 / float(max(ret_count, 1)),
         RETAIN=retain,
         WRITE_ORDER=write_order,
         CONDITIONAL=conditional,

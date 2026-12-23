@@ -583,6 +583,7 @@ __global__ void gibbs_shared_kernel(
     const T* x_row = x_ng + static_cast<size_t>(n) * g_cnt;
     const int g_padded = ((g_cnt + blockDim.x - 1) / blockDim.x) * blockDim.x;
     const bool do_elbo = (compute_elbo != 0) && (sampler == 0);
+    int n_ret_seen = 0;
 
     for (int iter = 0; iter < max_iter; ++iter) {
         bool retain = (iter >= burn_in) && (((iter - burn_in) % thinning) == 0);
@@ -749,10 +750,14 @@ __global__ void gibbs_shared_kernel(
             }
 
             if (retain) {
+                ++n_ret_seen;
+                double inv_nr = 1.0 / static_cast<double>(n_ret_seen);
                 for (int k = 0; k < k_cnt; ++k) {
                     double tk = s_theta[k];
-                    s_sum[k] += tk;
-                    s_sum2[k] += tk * tk;
+                    double delta = tk - s_sum[k];
+                    double nm = s_sum[k] + delta * inv_nr;
+                    s_sum[k] = nm;
+                    s_sum2[k] += delta * (tk - nm);
                 }
                 if (do_elbo) {
                     if (conditional) {
@@ -783,12 +788,12 @@ __global__ void gibbs_shared_kernel(
     double* out_th = out_theta_nk + static_cast<size_t>(n) * k_cnt;
     double* out_cv = out_theta_cv_nk + static_cast<size_t>(n) * k_cnt;
     for (int k = tid; k < k_cnt; k += blockDim.x) {
-        double tm = s_sum[k] * inv_ret;
+        double tm = s_sum[k];
         out_th[k] = tm;
         if (conditional && fixed_mask[k]) {
             out_cv[k] = 0.0;
         } else {
-            double var = s_sum2[k] * inv_ret - tm * tm;
+            double var = s_sum2[k] * inv_ret;
             out_cv[k] = (var > 0.0 && tm > 0.0) ? (sqrt(var) / tm) : 0.0;
         }
     }
@@ -856,6 +861,7 @@ __global__ void gibbs_tumor_theta_kernel(
     const T* x_row = x_ng + static_cast<size_t>(n) * g_cnt;
     const T* mal_row = psi_mal_ng + static_cast<size_t>(n) * g_cnt;
     const int g_padded = ((g_cnt + blockDim.x - 1) / blockDim.x) * blockDim.x;
+    int n_ret_seen = 0;
 
     for (int iter = 0; iter < max_iter; ++iter) {
         bool retain = (iter >= burn_in) && (((iter - burn_in) % thinning) == 0);
@@ -949,10 +955,14 @@ __global__ void gibbs_tumor_theta_kernel(
             double inv_g = 1.0 / g_sum;
             for (int k = 0; k < k_cnt; ++k) s_theta[k] *= inv_g;
             if (retain) {
+                ++n_ret_seen;
+                double inv_nr = 1.0 / static_cast<double>(n_ret_seen);
                 for (int k = 0; k < k_cnt; ++k) {
                     double tk = s_theta[k];
-                    s_sum[k] += tk;
-                    s_sum2[k] += tk * tk;
+                    double delta = tk - s_sum[k];
+                    double nm = s_sum[k] + delta * inv_nr;
+                    s_sum[k] = nm;
+                    s_sum2[k] += delta * (tk - nm);
                 }
             }
         }
@@ -962,9 +972,9 @@ __global__ void gibbs_tumor_theta_kernel(
     double* out_th = out_theta_nk + static_cast<size_t>(n) * k_cnt;
     double* out_cv = out_theta_cv_nk + static_cast<size_t>(n) * k_cnt;
     for (int k = tid; k < k_cnt; k += blockDim.x) {
-        double tm = s_sum[k] * inv_ret;
+        double tm = s_sum[k];
         out_th[k] = tm;
-        double var = s_sum2[k] * inv_ret - tm * tm;
+        double var = s_sum2[k] * inv_ret;
         out_cv[k] = (var > 0.0 && tm > 0.0) ? (sqrt(var) / tm) : 0.0;
     }
 }
@@ -1001,6 +1011,7 @@ __global__ void instaprism_shared_fp_kernel(
 
     const T* x_row = x_ng + static_cast<size_t>(n) * g_cnt;
     const int g_padded = ((g_cnt + blockDim.x - 1) / blockDim.x) * blockDim.x;
+    int n_ret_seen = 0;
 
     for (int iter = 0; iter < max_iter; ++iter) {
         for (int k = tid; k < k_cnt; k += blockDim.x) s_acc[k] = 0.0;
@@ -1091,6 +1102,7 @@ __global__ void instaprism_tumor_fp_kernel(
     const T* x_row = x_ng + static_cast<size_t>(n) * g_cnt;
     const T* mal_row = psi_mal_ng + static_cast<size_t>(n) * g_cnt;
     const int g_padded = ((g_cnt + blockDim.x - 1) / blockDim.x) * blockDim.x;
+    int n_ret_seen = 0;
 
     for (int iter = 0; iter < max_iter; ++iter) {
         for (int k = tid; k < k_cnt; k += blockDim.x) s_acc[k] = 0.0;
@@ -1193,6 +1205,7 @@ __global__ void instaprism_conditional_fp_kernel(
     const T* x_row = x_ng + static_cast<size_t>(n) * g_cnt;
     const T* df_row = denom_fixed_ng + static_cast<size_t>(n) * g_cnt;
     const int g_padded = ((g_cnt + blockDim.x - 1) / blockDim.x) * blockDim.x;
+    int n_ret_seen = 0;
 
     for (int iter = 0; iter < max_iter; ++iter) {
         for (int k = tid; k < k_free; k += blockDim.x) s_acc[k] = 0.0;

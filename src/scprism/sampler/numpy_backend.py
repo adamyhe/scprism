@@ -82,8 +82,9 @@ def _sample_joint_inner(
         else np.full(K, 1.0 / K)
     )
     Z_sum = np.zeros((G, K))
-    theta_sum = np.zeros(K)
-    theta2_sum = np.zeros(K)
+    theta_mean = np.zeros(K)
+    theta_m2 = np.zeros(K)
+    n_ret_seen = 0
     elbo = 0.0
 
     for i in range(max_iter):
@@ -113,18 +114,19 @@ def _sample_joint_inner(
         theta_i = _sample_dirichlet_scaled(rng, Z_nk + float(options["alpha"]), 1.0)
 
         if i in gibbs_idx:
-            # Accumulate retained states only; burn-in and thinning are handled
-            # by the membership test against the R-compatible retained index set.
+            # Accumulate retained states via Welford online moments.
             Z_sum += Z_n
-            theta_sum += theta_i
-            theta2_sum += theta_i**2
+            n_ret_seen += 1
+            delta = theta_i - theta_mean
+            theta_mean += delta / n_ret_seen
+            theta_m2 += delta * (theta_i - theta_mean)
             if allocation_sampler == "exact":
                 # ELBO contribution: sum(lfactorial(Z_nk)) - sum(lfactorial(Z_n))
                 elbo += gammaln(Z_nk + 1).sum() - gammaln(Z_n + 1).sum()
 
-    theta_mean = theta_sum / n_retained
-    with np.errstate(invalid="ignore", divide="ignore"):
-        theta_cv = np.sqrt(theta2_sum / n_retained - theta_mean**2) / theta_mean
+    var = np.maximum(theta_m2 / n_retained, 0.0)
+    pos_m = (theta_mean > 0.0) & (var > 0.0)
+    theta_cv = np.where(pos_m, np.sqrt(var) / np.where(pos_m, theta_mean, 1.0), 0.0)
 
     return SamplerResult(
         Z=Z_sum / n_retained,
@@ -158,8 +160,9 @@ def _sample_theta_inner(
         if theta_init is not None
         else np.full(K, 1.0 / K)
     )
-    theta_sum = np.zeros(K)
-    theta2_sum = np.zeros(K)
+    theta_mean = np.zeros(K)
+    theta_m2 = np.zeros(K)
+    n_ret_seen = 0
 
     for i in range(max_iter):
         prob_mat = phi * theta_i[:, np.newaxis]
@@ -181,12 +184,14 @@ def _sample_theta_inner(
         theta_i = _sample_dirichlet_scaled(rng, Z_nk + float(options["alpha"]), 1.0)
 
         if i in gibbs_idx:
-            theta_sum += theta_i
-            theta2_sum += theta_i**2
+            n_ret_seen += 1
+            delta = theta_i - theta_mean
+            theta_mean += delta / n_ret_seen
+            theta_m2 += delta * (theta_i - theta_mean)
 
-    theta_mean = theta_sum / n_retained
-    with np.errstate(invalid="ignore", divide="ignore"):
-        theta_cv = np.sqrt(theta2_sum / n_retained - theta_mean**2) / theta_mean
+    var = np.maximum(theta_m2 / n_retained, 0.0)
+    pos_m = (theta_mean > 0.0) & (var > 0.0)
+    theta_cv = np.where(pos_m, np.sqrt(var) / np.where(pos_m, theta_mean, 1.0), 0.0)
 
     return SamplerResult(
         Z=np.zeros((G, K)),

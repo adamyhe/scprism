@@ -92,14 +92,30 @@ def _mle_eval_with_exp_nb(
     lse_term = 0.0
     for t in range(T):
         st = s_vec[t]
-        s_out[t] = st
-        lse_term += Z_t_clean[t] * (stab + math.log(st))
+        if st > 1e-300:
+            s_out[t] = st
+            lse_term += Z_t_clean[t] * (stab + math.log(st))
+        else:
+            # Fallback when gamma peaks on genes where phi[t, i] == 0
+            stab_t = -math.inf
+            for i in range(G):
+                if phi[t, i] > 0.0:
+                    vl = gamma[i] + math.log(phi[t, i])
+                    if vl > stab_t:
+                        stab_t = vl
+            st_pos = 0.0
+            for i in range(G):
+                if phi[t, i] > 0.0:
+                    st_pos += _exp_nonpos_f64(gamma[i] + math.log(phi[t, i]) - stab_t)
+            s_out[t] = -1.0  # sentinel telling gradient to use log-stabilized row t
+            lse_term += Z_t_clean[t] * (stab_t + math.log(st_pos))
     return -(z_dot_phi_log + z_dot_gamma - lse_term)
 
 
 @numba.njit(cache=True, fastmath={"reassoc", "contract"})
 def _mle_grad_and_dots_nb(
     phi: np.ndarray,
+    gamma: np.ndarray,
     Z_g_sum: np.ndarray,
     Z_t: np.ndarray,
     exp_cur: np.ndarray,
@@ -111,20 +127,56 @@ def _mle_grad_and_dots_nb(
 ) -> tuple[float, float, float]:
     """Fused MLE gradient (reusing ``exp_cur`` and ``s_cur``) + CG dot products."""
     T, G = phi.shape
+    has_fallback = False
     for t in range(T):
-        w_t[t] = Z_t[t] / s_cur[t]
+        if s_cur[t] > 0.0:
+            w_t[t] = Z_t[t] / s_cur[t]
+        else:
+            w_t[t] = 0.0
+            has_fallback = True
     acc = w_t @ phi
     g1 = 0.0
     g2 = 0.0
     gradsqr = 0.0
-    for i in range(G):
-        gi = -(Z_g_sum[i] - exp_cur[i] * acc[i])
-        g[i] = gi
-        diff = gi - c[i]
-        g1 += gi * diff
-        g2 += t_dir[i] * diff
-        gradsqr += gi * gi
-        c[i] = gi
+    if not has_fallback:
+        for i in range(G):
+            gi = -(Z_g_sum[i] - exp_cur[i] * acc[i])
+            g[i] = gi
+            diff = gi - c[i]
+            g1 += gi * diff
+            g2 += t_dir[i] * diff
+            gradsqr += gi * gi
+            c[i] = gi
+    else:
+        psi_acc = np.empty(G)
+        for i in range(G):
+            psi_acc[i] = exp_cur[i] * acc[i]
+        for t in range(T):
+            if s_cur[t] <= 0.0:
+                stab_t = -math.inf
+                for i in range(G):
+                    if phi[t, i] > 0.0:
+                        vl = gamma[i] + math.log(phi[t, i])
+                        if vl > stab_t:
+                            stab_t = vl
+                st_pos = 0.0
+                for i in range(G):
+                    if phi[t, i] > 0.0:
+                        st_pos += _exp_nonpos_f64(gamma[i] + math.log(phi[t, i]) - stab_t)
+                scale_t = Z_t[t] / st_pos
+                for i in range(G):
+                    if phi[t, i] > 0.0:
+                        psi_acc[i] += scale_t * _exp_nonpos_f64(
+                            gamma[i] + math.log(phi[t, i]) - stab_t
+                        )
+        for i in range(G):
+            gi = -(Z_g_sum[i] - psi_acc[i])
+            g[i] = gi
+            diff = gi - c[i]
+            g1 += gi * diff
+            g2 += t_dir[i] * diff
+            gradsqr += gi * gi
+            c[i] = gi
     return g1, g2, gradsqr
 
 
@@ -160,7 +212,8 @@ def _rcgminu_mle_nb(
             if not math.isnan(z):
                 Z_g_sum[i] += z
                 zt += z
-                z_dot_phi_log += z * phi_log[t, i]
+                if z > 0.0 and phi[t, i] > 0.0:
+                    z_dot_phi_log += z * phi_log[t, i]
         Z_t_clean[t] = zt
 
     bvec = np.zeros(n)
@@ -209,7 +262,7 @@ def _rcgminu_mle_nb(
                 return par_saved, fmin, ifn, ig, convergence
 
             g1, g2, gradsqr = _mle_grad_and_dots_nb(
-                phi, Z_g_sum, Z_t, exp_cur, s_cur, t_dir, c, g, w_t
+                phi, par_saved, Z_g_sum, Z_t, exp_cur, s_cur, t_dir, c, g, w_t
             )
 
             g3 = 1.0
@@ -340,7 +393,11 @@ def optimize_psi_one_gamma(
 
     if int(ctrl["trace"]) == 0:
         phi_c = np.ascontiguousarray(phi, dtype=np.float64)
-        phi_log_c = np.ascontiguousarray(np.log(phi_c), dtype=np.float64)
+        with np.errstate(divide="ignore"):
+            phi_log_c = np.ascontiguousarray(
+                np.where(phi_c > 0.0, np.log(np.where(phi_c > 0.0, phi_c, 1.0)), -np.inf),
+                dtype=np.float64,
+            )
         n_jobs = max(1, int(normalized_options["n_jobs"]))
         with threadpool_limits(limits=n_jobs, user_api="blas"):
             opt_gamma, value, _ifn, _ig, _convergence = _rcgminu_mle_nb(

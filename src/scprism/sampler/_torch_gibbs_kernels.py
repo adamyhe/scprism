@@ -50,6 +50,16 @@ if _TORCH_AVAILABLE:
             return res * scale.to(out_dtype)
         return res if scale == 1.0 else res * scale
 
+    def _cv_from_welford(
+        theta_mean: "torch.Tensor",
+        theta_m2: "torch.Tensor",
+        n_retained: int,
+    ) -> "torch.Tensor":
+        """Compute posterior CV from Welford moments without small-mean clamp bias."""
+        var = (theta_m2 / n_retained).clamp(min=0.0)
+        pos = (theta_mean > 0.0) & (var > 0.0)
+        return torch.where(pos, var.sqrt() / torch.where(pos, theta_mean, 1.0), 0.0)
+
     def _gibbs_joint_iteration(
         phi_T: "torch.Tensor",  # (G, K), fixed for the whole chain
         X: "torch.Tensor",  # (N, G), fixed for the whole chain
@@ -297,6 +307,8 @@ if _TORCH_AVAILABLE:
             )
             if use_triton_dirichlet:
                 assert dir_seeds is not None
+                if retain:
+                    n_retained += 1
                 triton_dirichlet_step(
                     Z_nk,
                     theta,
@@ -305,6 +317,7 @@ if _TORCH_AVAILABLE:
                     alpha,
                     next(dir_seeds),
                     retain=retain,
+                    ret_count=n_retained if retain else 1,
                     order=order_buf if (use_sorted_k and i + 1 < chain_length) else None,
                     fixed_mask=fixed_mask_i8,
                     tau=tau_1d,
@@ -312,8 +325,6 @@ if _TORCH_AVAILABLE:
                     elbo_lfact=elbo_lfact if (track_elbo and retain) else None,
                     elbo_sum=elbo_sum if (track_elbo and retain) else None,
                 )
-                if retain:
-                    n_retained += 1
             else:
                 if conditional is None:
                     theta.copy_(_sample_dirichlet_torch(Z_nk.to(torch.float32).add_(alpha), 1.0))
@@ -326,9 +337,11 @@ if _TORCH_AVAILABLE:
                     assert free_sel is not None
                     theta[:, free_sel] = 0.0
                 if retain:
+                    n_retained += 1
                     theta64 = theta.to(sum_dtype)
-                    theta_sum += theta64
-                    theta2_sum += theta64**2
+                    delta = theta64 - theta_sum
+                    theta_sum.add_(delta / n_retained)
+                    theta2_sum.addcmul_(delta, theta64 - theta_sum)
                     if track_elbo and elbo_lfact is not None and elbo_sum is not None:
                         if conditional is not None:
                             pos_th = theta64 > 0.0
@@ -341,14 +354,11 @@ if _TORCH_AVAILABLE:
                             )
                         else:
                             elbo_sum += torch.lgamma(Z_nk + 1.0).sum(dim=1) - elbo_lfact
-                    n_retained += 1
 
         if n_retained == 0:
             raise ValueError("Gibbs control retains no samples")
-        theta_mean = theta_sum / n_retained
-        theta_cv = (theta2_sum / n_retained - theta_mean**2).clamp(
-            min=0.0
-        ).sqrt() / theta_mean.clamp(min=1e-12)
+        theta_mean = theta_sum
+        theta_cv = _cv_from_welford(theta_mean, theta2_sum, n_retained)
         if conditional is not None:
             theta_cv[:, conditional[1]] = 0.0
         Z_mean = None
@@ -737,8 +747,11 @@ if _TORCH_AVAILABLE:
                     # float32 -> float64 inside the kernel, so the accumulation is
                     # still exact in fp64 with no temporary.
                     Z_sum.add_(Z_n)
-                theta_sum += theta.to(sum_dtype)
-                theta2_sum += (theta**2).to(sum_dtype)
+                n_retained += 1
+                theta64 = theta.to(sum_dtype)
+                delta = theta64 - theta_sum
+                theta_sum.add_(delta / n_retained)
+                theta2_sum.addcmul_(delta, theta64 - theta_sum)
                 if track_elbo and elbo_acc is not None:
                     assert Z_n is not None
                     Z_nk64 = Z_n.sum(dim=1, dtype=sum_dtype)
@@ -746,12 +759,9 @@ if _TORCH_AVAILABLE:
                         torch.lgamma(Z_nk64 + 1.0).sum()
                         - torch.lgamma(Z_n.to(sum_dtype) + 1.0).sum()
                     )
-                n_retained += 1
 
-        theta_mean = theta_sum / n_retained
-        theta_cv = (theta2_sum / n_retained - theta_mean**2).clamp(
-            min=0.0
-        ).sqrt() / theta_mean.clamp(min=1e-12)
+        theta_mean = theta_sum
+        theta_cv = _cv_from_welford(theta_mean, theta2_sum, n_retained)
         del Z_n, remaining, p_rem, Z_merged_tmp, merge_mat
         Z_sum.div_(n_retained)
         Z_mean = Z_sum.to(dtype)
@@ -839,14 +849,14 @@ if _TORCH_AVAILABLE:
             theta = _sample_dirichlet_torch(Z_nk + alpha, 1.0)
 
             if i >= burn_in and (i - burn_in) % thinning == 0:
-                theta_sum += theta.to(sum_dtype)
-                theta2_sum += (theta**2).to(sum_dtype)
                 n_retained += 1
+                theta64 = theta.to(sum_dtype)
+                delta = theta64 - theta_sum
+                theta_sum.add_(delta / n_retained)
+                theta2_sum.addcmul_(delta, theta64 - theta_sum)
 
-        theta_mean = theta_sum / n_retained
-        theta_cv = (theta2_sum / n_retained - theta_mean**2).clamp(
-            min=0.0
-        ).sqrt() / theta_mean.clamp(min=1e-12)
+        theta_mean = theta_sum
+        theta_cv = _cv_from_welford(theta_mean, theta2_sum, n_retained)
         return theta_mean.to(dtype), theta_cv.to(dtype)
 
     def _gibbs_joint_conditional_batch(
@@ -955,9 +965,11 @@ if _TORCH_AVAILABLE:
                 # float32 -> float64 inside the kernel, so the accumulation is
                 # still exact in fp64 with no temporary.
                 Z_sum.add_(Z_n)
+                n_retained += 1
                 theta64 = theta.to(sum_dtype)
-                theta_sum += theta64
-                theta2_sum += theta64**2
+                delta = theta64 - theta_sum
+                theta_sum.add_(delta / n_retained)
+                theta2_sum.addcmul_(delta, theta64 - theta_sum)
                 if track_elbo and elbo_acc is not None:
                     assert Z_n is not None
                     Z_nk64 = Z_n.sum(dim=1, dtype=sum_dtype)
@@ -967,14 +979,11 @@ if _TORCH_AVAILABLE:
                         -torch.lgamma(Z_n.to(sum_dtype) + 1.0).sum()
                         + torch.where(pos_th, (Z_nk64 + (alpha - 1.0)) * lth, 0.0).sum()
                     )
-                n_retained += 1
 
         if n_retained == 0:
             raise ValueError("Gibbs control retains no samples")
-        theta_mean = theta_sum / n_retained
-        theta_cv = (theta2_sum / n_retained - theta_mean**2).clamp(
-            min=0.0
-        ).sqrt() / theta_mean.clamp(min=1e-12)
+        theta_mean = theta_sum
+        theta_cv = _cv_from_welford(theta_mean, theta2_sum, n_retained)
         theta_cv[:, fixed_mask] = 0.0
         del Z_n, remaining, p_rem
         Z_sum.div_(n_retained)

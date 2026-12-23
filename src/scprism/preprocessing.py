@@ -40,14 +40,23 @@ def norm_to_one(ref: np.ndarray, pseudo_min: float) -> np.ndarray:
 
     Rows where every gene has non-zero expression are normalized without pseudo_min
     (plain division by row sum), matching the R reference implementation.
+    All-zero rows fall back to the uniform distribution ``1 / G`` instead of ``NaN``.
     """
     G = ref.shape[1]
+    if pseudo_min < 0.0 or pseudo_min * G >= 1.0:
+        raise ValueError(
+            f"pseudo_min={pseudo_min} must be non-negative with pseudo_min * G < 1 (G={G})"
+        )
     row_sums = ref.sum(axis=1, keepdims=True)
-    phi = ref / row_sums * (1.0 - pseudo_min * G) + pseudo_min
+    zero_rows = row_sums[:, 0] <= 0.0
+    safe_sums = np.where(row_sums > 0.0, row_sums, 1.0)
+    phi = ref / safe_sums * (1.0 - pseudo_min * G) + pseudo_min
 
-    all_positive = ref.min(axis=1) > 0
+    all_positive = (ref.min(axis=1) > 0) & (~zero_rows)
     if all_positive.any():
-        phi[all_positive] = ref[all_positive] / row_sums[all_positive]
+        phi[all_positive] = ref[all_positive] / safe_sums[all_positive]
+    if zero_rows.any():
+        phi[zero_rows] = 1.0 / G
 
     return phi
 
