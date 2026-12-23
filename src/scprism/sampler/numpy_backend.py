@@ -18,7 +18,7 @@ from joblib import Parallel, delayed
 from scipy.special import gammaln
 
 from .. import progress as progress_mod
-from .conditional import sample_joint_conditional_gibbs
+from .conditional import _sample_dirichlet_scaled, sample_joint_conditional_gibbs
 from .numba_gibbs import (
     run_joint_conditional_numba,
     run_joint_conditional_stats_numba,
@@ -108,10 +108,9 @@ def _sample_joint_inner(
             rates = probs.T * X_n[:, np.newaxis]
             Z_n = rng.poisson(rates).astype(np.float64)
 
-        # --- sample theta_n: Dirichlet via Gamma trick ---
+        # --- sample theta_n: Dirichlet via Gamma trick (underflow-safe) ---
         Z_nk = Z_n.sum(axis=0)  # (K,)
-        gammas = rng.gamma(shape=Z_nk + float(options["alpha"]))  # (K,)
-        theta_i = gammas / gammas.sum()
+        theta_i = _sample_dirichlet_scaled(rng, Z_nk + float(options["alpha"]), 1.0)
 
         if i in gibbs_idx:
             # Accumulate retained states only; burn-in and thinning are handled
@@ -179,8 +178,7 @@ def _sample_theta_inner(
             rates = probs.T * X_n[:, np.newaxis]
             Z_nk = rng.poisson(rates).sum(axis=0).astype(np.float64)
 
-        gammas = rng.gamma(shape=Z_nk + float(options["alpha"]))
-        theta_i = gammas / gammas.sum()
+        theta_i = _sample_dirichlet_scaled(rng, Z_nk + float(options["alpha"]), 1.0)
 
         if i in gibbs_idx:
             theta_sum += theta_i

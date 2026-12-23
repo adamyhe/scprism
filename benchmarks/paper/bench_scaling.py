@@ -272,6 +272,115 @@ def _bench_reference_collapse(
     return rows
 
 
+def _bench_reference_collapse_real(
+    real_data_root: Path, repeats: int = 3
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Subsample real GTEx snRNA-seq and Wu 2021 BRCA scRNA-seq CSR atlases at matched N=100 bulk."""
+    import gc
+
+    from benchmarks.paper import bench_brca_cohort as b8_mod
+    from benchmarks.paper import bench_gtex_cohort as b7_mod
+    from scprism.new_prism import new_prism
+
+    gtex_dir = real_data_root / "gtex"
+    brca_dir = real_data_root / "brca"
+    out: dict[str, list[dict[str, Any]]] = {}
+    rng = np.random.default_rng(7)
+
+    def _sweep_atlas(
+        ref_csr,
+        ct_all,
+        cs_all,
+        genes: list[str],
+        bulk_100: np.ndarray,
+        m_points: list[int],
+        key: str | None,
+    ) -> list[dict[str, Any]]:
+        m_total = ref_csr.shape[0]
+        g_genes = ref_csr.shape[1]
+        sample_names = [f"S{i}" for i in range(bulk_100.shape[0])]
+        # Warm up Numba CSR collapse kernel once outside timing
+        w_idx = np.sort(rng.choice(m_total, size=min(1000, m_total), replace=False))
+        _ = new_prism(
+            reference=ref_csr[w_idx].tocsr(),
+            cell_type_labels=ct_all[w_idx],
+            cell_state_labels=cs_all[w_idx],
+            mixture=bulk_100,
+            ref_gene_names=genes,
+            mixture_gene_names=genes,
+            sample_names=sample_names,
+            key=key,
+            outlier_cut=1.0,
+        )
+        rows: list[dict[str, Any]] = []
+        for m in m_points:
+            m_use = min(m, m_total)
+            idx = np.arange(m_total) if m_use == m_total else np.sort(rng.choice(m_total, size=m_use, replace=False))
+            sub_csr = ref_csr[idx].tocsr()
+            sub_ct = ct_all[idx]
+            sub_cs = cs_all[idx]
+            ts: list[float] = []
+            peak_mbs: list[float] = []
+            for _ in range(repeats):
+                gc.collect()
+                tracemalloc.start()
+                t0 = time.perf_counter()
+                _ = new_prism(
+                    reference=sub_csr,
+                    cell_type_labels=sub_ct,
+                    cell_state_labels=sub_cs,
+                    mixture=bulk_100,
+                    ref_gene_names=genes,
+                    mixture_gene_names=genes,
+                    sample_names=sample_names,
+                    key=key,
+                    outlier_cut=1.0,
+                )
+                ts.append(time.perf_counter() - t0)
+                _, pb = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+                peak_mbs.append(pb / (1024.0 * 1024.0))
+            rows.append(
+                {
+                    "M_cells": int(m_use),
+                    "G_genes": int(g_genes),
+                    "K_states": int(len(np.unique(sub_cs))),
+                    "nnz": int(sub_csr.nnz),
+                    "density": round(float(sub_csr.nnz) / (m_use * g_genes), 4),
+                    "seconds": round(float(np.median(ts)), 4),
+                    "seconds_raw": [round(x, 4) for x in ts],
+                    "tracemalloc_peak_mb": round(float(np.median(peak_mbs)), 2),
+                }
+            )
+        return rows
+
+    if (gtex_dir / "GTEx_8_tissues_snRNAseq_atlas_071421.public_obs.h5ad").exists():
+        prism_g, _, meta_g = b7_mod._prepare_gtex_inputs(gtex_dir, max_per_tissue=20)
+        bulk_100 = np.ascontiguousarray(prism_g.mixture[:100], dtype=np.float64)
+        out["gtex_snrna"] = _sweep_atlas(
+            meta_g["ref_pc"],
+            meta_g["cell_types_all"],
+            meta_g["cell_states_all"],
+            list(meta_g["pc_genes"]),
+            bulk_100,
+            [1_000, 10_000, 50_000, 100_000, int(meta_g["ref_pc"].shape[0])],
+            key=None,
+        )
+    if (brca_dir / "prepared_wu2021_csr.npz").exists():
+        prism_b, _, _, _, ref_b, genes_b, wu_meta = b8_mod._prepare_brca_inputs(brca_dir, max_tumors=100)
+        bulk_100 = np.ascontiguousarray(prism_b.mixture[:100], dtype=np.float64)
+        out["brca_scrna"] = _sweep_atlas(
+            ref_b,
+            wu_meta["celltype_major"].astype(str).to_numpy(),
+            wu_meta["celltype_minor"].astype(str).to_numpy(),
+            list(genes_b),
+            bulk_100,
+            [1_000, 10_000, 25_000, 50_000, int(ref_b.shape[0])],
+            key="Cancer Epithelial",
+        )
+    return out or None
+
+
 def _bench_rebuild_z(data_dir: Path, n_jobs: int, repeats: int) -> list[dict[str, Any]]:
     from scprism.extract import get_exp
     from scprism.run_prism import rebuild_cell_type_z, run_prism
@@ -330,6 +439,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=Path("benchmarks/paper/results"))
     parser.add_argument("--n-jobs", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--real-data-dir",
+        type=Path,
+        default=Path(__file__).resolve().parents[2] / "data" / "real_benchmarks",
+    )
     args = parser.parse_args(argv)
 
     meta = collect_system_metadata(probe_torch=True)
@@ -347,9 +461,14 @@ def main(argv: list[str] | None = None) -> int:
         quick,
     )
     ref_rows = _bench_reference_collapse(m_list)
+    real_sweep = (
+        None
+        if quick or not args.real_data_dir.is_dir()
+        else _bench_reference_collapse_real(args.real_data_dir, repeats=args.repeats)
+    )
     rebuild_rows = _bench_rebuild_z(args.data_dir, args.n_jobs, 1 if quick else args.repeats)
 
-    payload = {
+    payload: dict[str, Any] = {
         "benchmark": "B2_scaling",
         "preset": args.preset,
         "metadata": meta,
@@ -357,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
         "reference_collapse": ref_rows,
         "rebuild_z": rebuild_rows,
     }
+    if real_sweep is not None:
+        payload["reference_collapse_real_sweep"] = real_sweep
     write_json_atomic(args.out_dir / "b2_scaling.json", payload)
     print(f"[B2] Wrote {args.out_dir / 'b2_scaling.json'}")
     return 0

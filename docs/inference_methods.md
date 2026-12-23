@@ -254,21 +254,20 @@ spends ~88% of deconvolution time sampling the `K_state`-component initial
 chain and ~95% of 20-cycle embedding time sampling transient EM cycles whose
 intermediate `eta^(t)` are discarded.
 
-Passing `compute_cv=True` unlocks a unified **MAP-warm-started hybrid path**
-across both workflows. Because the fixed-point solution on a fixed reference
-(`psi_hat` or `eta_hat`) solves for the MAP estimate of the log-concave
-unimodal posterior under a uniform Dirichlet prior (`alpha=1`), initializing
-the Gibbs chain directly at that tightly converged MAP estimate (`tol=1e-6`,
-up to `max_iter=1000`) places the chain in the stationary distribution on
-iteration 1 (`max|theta_1 - theta_GT| <= 4.0e-4` vs. `0.59–0.70` from uniform
-initialization across all 169 TCGA-GBM tumors). Because consecutive Gibbs draws
-remain correlated, hybrid `compute_cv=True` defaults to `burn_in=50,
-chain_length=550, thinning=1` (500 consecutive draws, matching 1,000-iteration
-uniform-start BayesPrism CV accuracy vs. 100,000-iteration ground truth in
-~1.8× fewer iterations). Callers who prefer higher precision at standard
+Passing `compute_cv=True` unlocks a unified **warm-started hybrid path**
+across both workflows. Because the fixed-point iteration on a fixed positive
+reference (`psi_hat` or `eta_hat`) maximizes the concave uniform-prior
+(`alpha=1`) log-likelihood (with a unique mode under the simplex rank
+condition, for the solver's offset profiles), initializing the Gibbs chain at
+that tightly converged fixed-point estimate (`tol=1e-6`, up to `max_iter=1000`)
+reduces the early transient relative to uniform initialization on real bulk
+cohorts. Because consecutive Gibbs draws remain correlated and warm-starting at
+the mode does not itself establish stationarity, hybrid `compute_cv=True`
+defaults to `burn_in=50, chain_length=550, thinning=1` (500 consecutive draws,
+empirically matching 1,000-iteration uniform-start BayesPrism CV error on
+TCGA-GBM). Callers who prefer lower Monte Carlo variance at standard
 1,000-iteration runtime can pass `cv_inference_options={"chain_length": 1000}`
-(keeping `burn_in=50, thinning=1`, 950 draws) to reduce CV relative MAE by
-~27–28%.
+(keeping `burn_in=50, thinning=1`, 950 draws).
 
 1. **Deconvolution (`prism.run(method="instaprism", compute_cv=True)`):**
    Stages 1–2 run fast deterministic InstaPrism and MAP/MLE reference updating,

@@ -64,6 +64,40 @@ def _validate_conditional_inputs(
     return X_n, phi, theta_fixed, fixed_mask, free_idx, tau
 
 
+def _sample_dirichlet_scaled(
+    rng: np.random.Generator,
+    shapes: np.ndarray,
+    scale: float,
+) -> np.ndarray:
+    """Sample ``scale * Dirichlet(shapes)`` without small-shape Gamma underflow."""
+    shapes_arr = np.asarray(shapes, dtype=np.float64)
+    if shapes_arr.size == 0 or scale <= 0.0:
+        return np.zeros_like(shapes_arr, dtype=np.float64)
+    pos = shapes_arr > 0.0
+    if not np.any(pos):
+        return np.zeros_like(shapes_arr, dtype=np.float64)
+    if np.any(shapes_arr >= 1.0):
+        gammas = np.where(pos, rng.gamma(shape=np.where(pos, shapes_arr, 1.0)), 0.0)
+        gamma_sum = float(gammas.sum())
+        if gamma_sum > 0.0:
+            return scale * (gammas / gamma_sum)
+    # Exact log-space Marsaglia-Tsang boost: log G_a = log G_{a+1} + log(U) / a.
+    # Avoids float64 underflow when all shapes < 1 (e.g. zero free reads at alpha=1e-8).
+    small = pos & (shapes_arr < 1.0)
+    base_shape = np.where(small, shapes_arr + 1.0, np.where(pos, shapes_arr, 1.0))
+    base = rng.gamma(shape=base_shape)
+    u = 1.0 - rng.random(shapes_arr.shape)  # strictly in (0, 1]
+    log_g = np.where(
+        pos,
+        np.log(np.maximum(base, 1e-300))
+        + np.where(small, np.log(u) / np.where(small, shapes_arr, 1.0), 0.0),
+        -np.inf,
+    )
+    max_lg = float(np.max(log_g))
+    e = np.where(pos, np.exp(log_g - max_lg), 0.0)
+    return scale * (e / float(e.sum()))
+
+
 def sample_joint_conditional_gibbs(
     X_n: np.ndarray,
     phi: np.ndarray,
@@ -131,12 +165,9 @@ def sample_joint_conditional_gibbs(
             Z_n = rng.poisson(probs.T * X_n[:, np.newaxis]).astype(np.float64)
 
         if tau > 0:
-            gammas = rng.gamma(shape=Z_n[:, free_idx].sum(axis=0) + float(options["alpha"]))
-            gamma_sum = gammas.sum()
-            if gamma_sum > 0:
-                theta_i[free_idx] = tau * gammas / gamma_sum
-            else:
-                theta_i[free_idx] = tau / len(free_idx)
+            theta_i[free_idx] = _sample_dirichlet_scaled(
+                rng, Z_n[:, free_idx].sum(axis=0) + float(options["alpha"]), tau
+            )
         else:
             theta_i[free_idx] = 0.0
         theta_i[fixed_mask] = theta_fixed[fixed_mask]

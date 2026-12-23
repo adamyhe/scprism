@@ -320,6 +320,8 @@ def _prepare_gtex_inputs(
         "sample_sites": sample_sites,
         "donor_ids": donor_ids,
         "sn_ct_props": sn_ct_props,
+        "ref_raw": ref_csr,
+        "raw_genes": tuple(gene_ens),
         "ref_pc": ref_pc,
         "pc_genes": pc_genes,
         "cell_types_all": cell_types_all,
@@ -497,9 +499,15 @@ def _leave_donor_out_pseudobulk(
     n_folds: int = 4,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Zero-leakage 4-fold leave-donor-out real-cell pseudobulk validation across 16 GTEx donors."""
-    ref_pc: sp.csr_matrix = meta_cohort["ref_pc"]
-    pc_genes: tuple[str, ...] = meta_cohort["pc_genes"]
+    """Zero-leakage 4-fold leave-donor-out real-cell pseudobulk validation across 16 GTEx donors.
+
+    Both cell-level reference aggregation AND gene cleanup / protein-coding selection
+    (``exp_cells=5``) are fit strictly on each fold's training donors, and true RNA
+    fractions are computed on the exact post-outlier-filtering gene set used in inference.
+    """
+    ref_raw: sp.csr_matrix = meta_cohort.get("ref_raw", meta_cohort["ref_pc"])
+    raw_genes: tuple[str, ...] = tuple(meta_cohort.get("raw_genes", meta_cohort["pc_genes"]))
+    raw_gene_idx = {g: i for i, g in enumerate(raw_genes)}
     ct_all: np.ndarray = meta_cohort["cell_types_all"]
     cs_all: np.ndarray = meta_cohort["cell_states_all"]
     donors_sn: np.ndarray = meta_cohort["donors_sn"]
@@ -507,7 +515,6 @@ def _leave_donor_out_pseudobulk(
 
     all_cts = sorted(np.unique(ct_all).tolist())
     ct_to_idx = {c: i for i, c in enumerate(all_cts)}
-    cell_umis = np.asarray(ref_pc.sum(axis=1), dtype=np.float64).ravel()
 
     uniq_donors = sorted(np.unique(donors_sn).tolist())
     rng = np.random.default_rng(seed)
@@ -522,42 +529,75 @@ def _leave_donor_out_pseudobulk(
     pred_gb_list: list[np.ndarray] = []
     cv_gb_list: list[np.ndarray] = []
     sample_labels: list[str] = []
+    sample_donors: list[str] = []
+    fold_gene_counts: list[int] = []
 
     for fold_idx, te_donors in enumerate(folds):
         tr_mask = ~np.isin(donors_sn, te_donors)
         te_mask = ~tr_mask
-        # Collect held-out (donor, site) pairs
+
+        # Training-fold-only gene cleanup & protein-coding selection (zero leakage)
+        ref_tr_raw = ref_raw[tr_mask].tocsr()
+        ref_tr_clean, tr_clean_genes = pp.cleanup_genes(
+            ref_tr_raw,
+            raw_genes,
+            input_type="count.matrix",
+            species="hs",
+            gene_group=["Rb", "Mrp", "other_Rb", "chrM", "MALAT1", "chrX", "chrY"],
+            exp_cells=5,
+        )
+        ref_tr_pc, fold_pc_genes = pp.select_gene_type(
+            ref_tr_clean, tr_clean_genes, gene_type=["protein_coding"]
+        )
+        ref_tr_pc = sp.csr_matrix(ref_tr_pc, dtype=np.float32)
+        fold_col_idx = np.array([raw_gene_idx[g] for g in fold_pc_genes], dtype=np.int64)
+
+        # Collect held-out (donor, site) pairs on the training-selected genes
         te_pairs = sorted(set(zip(donors_sn[te_mask].tolist(), sites_sn[te_mask].tolist())))
-        pb_rows = np.zeros((len(te_pairs), ref_pc.shape[1]), dtype=np.float64)
-        fold_true_rna = np.zeros((len(te_pairs), len(all_cts)), dtype=np.float64)
-        fold_true_cell = np.zeros((len(te_pairs), len(all_cts)), dtype=np.float64)
+        pb_rows = np.zeros((len(te_pairs), len(fold_pc_genes)), dtype=np.float64)
         fold_names: list[str] = []
+        fold_donors_cur: list[str] = []
+        pair_masks: list[np.ndarray] = []
 
         for pi, (d_id, site) in enumerate(te_pairs):
             pmask = (donors_sn == d_id) & (sites_sn == site)
-            pb_rows[pi] = np.asarray(ref_pc[pmask].sum(axis=0), dtype=np.float64).ravel()
+            pair_masks.append(pmask)
+            pb_rows[pi] = np.asarray(
+                ref_raw[pmask][:, fold_col_idx].sum(axis=0), dtype=np.float64
+            ).ravel()
+            fold_names.append(f"{d_id}|{site}")
+            fold_donors_cur.append(d_id)
+
+        prism_fold = Prism.from_counts(
+            reference=ref_tr_pc,
+            cell_type_labels=ct_all[tr_mask],
+            cell_state_labels=cs_all[tr_mask],
+            mixture=pb_rows,
+            ref_gene_names=fold_pc_genes,
+            mixture_gene_names=fold_pc_genes,
+            sample_names=fold_names,
+            key=None,
+            outlier_cut=0.01,
+            outlier_fraction=0.1,
+        )
+        final_genes = list(prism_fold.phi_cell_state.gene_names)
+        fold_gene_counts.append(len(final_genes))
+        final_raw_idx = np.array([raw_gene_idx[g] for g in final_genes], dtype=np.int64)
+
+        # True RNA fractions on the exact post-outlier-filtering gene set used by Prism
+        fold_true_rna = np.zeros((len(te_pairs), len(all_cts)), dtype=np.float64)
+        fold_true_cell = np.zeros((len(te_pairs), len(all_cts)), dtype=np.float64)
+        for pi, pmask in enumerate(pair_masks):
             p_cts = ct_all[pmask]
-            p_umis = cell_umis[pmask]
+            p_umis = np.asarray(
+                ref_raw[pmask][:, final_raw_idx].sum(axis=1), dtype=np.float64
+            ).ravel()
             tot_umi = float(p_umis.sum())
             tot_cells = float(pmask.sum())
             for c_name, ci in ct_to_idx.items():
                 cm = p_cts == c_name
                 fold_true_rna[pi, ci] = float(p_umis[cm].sum()) / max(tot_umi, 1.0)
                 fold_true_cell[pi, ci] = float(cm.sum()) / max(tot_cells, 1.0)
-            fold_names.append(f"{d_id}|{site}")
-
-        prism_fold = Prism.from_counts(
-            reference=ref_pc[tr_mask].tocsr(),
-            cell_type_labels=ct_all[tr_mask],
-            cell_state_labels=cs_all[tr_mask],
-            mixture=pb_rows,
-            ref_gene_names=pc_genes,
-            mixture_gene_names=pc_genes,
-            sample_names=fold_names,
-            key=None,
-            outlier_cut=0.01,
-            outlier_fraction=0.1,
-        )
         fold_cts = list(prism_fold.phi_cell_type.cell_names)
         fold_ct_idx = {c: i for i, c in enumerate(fold_cts)}
 
@@ -607,6 +647,7 @@ def _leave_donor_out_pseudobulk(
         pred_gb_list.append(_align(res_gb.get_fraction("final").to_numpy()))
         cv_gb_list.append(_align(np.asarray(res_gb.posterior_theta_f.theta_cv, dtype=np.float64)))
         sample_labels.extend(fold_names)
+        sample_donors.extend(fold_donors_cur)
 
     true_rna = np.vstack(true_rna_list)
     true_cell = np.vstack(true_cell_list)
@@ -620,11 +661,29 @@ def _leave_donor_out_pseudobulk(
     sd_hyb = cv_hyb * pred_hyb
     act = (pred_hyb >= 1e-4) & np.isfinite(sd_hyb) & (sd_hyb > 0)
     err_sd_rho = float(stats.spearmanr(sd_hyb[act], abs_err_hyb[act]).statistic)
+    z_act = abs_err_hyb[act] / sd_hyb[act]
+
+    # Donor-level cluster bootstrap 95% CIs (1,000 resamples preserving within-donor dependence)
+    boot_rng = np.random.default_rng(seed + 999)
+    sample_donors_arr = np.asarray(sample_donors)
+    donor_row_idx = {d: np.where(sample_donors_arr == d)[0] for d in uniq_donors}
+    boot_r: list[float] = []
+    boot_rho: list[float] = []
+    for _ in range(1000):
+        chosen = boot_rng.choice(uniq_donors, size=len(uniq_donors), replace=True)
+        idx_b = np.concatenate([donor_row_idx[d] for d in chosen])
+        boot_r.append(float(stats.pearsonr(pred_hyb[idx_b].ravel(), true_rna[idx_b].ravel()).statistic))
+        p_b, e_b, s_b = pred_hyb[idx_b], abs_err_hyb[idx_b], sd_hyb[idx_b]
+        m_b = (p_b >= 1e-4) & np.isfinite(s_b) & (s_b > 0)
+        if m_b.sum() > 2:
+            boot_rho.append(float(stats.spearmanr(s_b[m_b], e_b[m_b]).statistic))
 
     out = {
         "n_donors": len(uniq_donors),
         "n_donor_tissue_samples": len(sample_labels),
         "n_cell_types": len(all_cts),
+        "fold_gene_counts": fold_gene_counts,
+        "training_fold_only_gene_filter": True,
         "vs_true_rna_fraction": {
             "instaprism_cuda": accuracy_metrics(pred_ip, true_rna),
             "hybrid_exact_cuda": accuracy_metrics(pred_hyb, true_rna),
@@ -640,6 +699,32 @@ def _leave_donor_out_pseudobulk(
             "substantial_005": _cv_metrics(cv_hyb, cv_gb, pred_gb, 0.05),
         },
         "uncertainty_error_spearman_rho": err_sd_rho,
+        "uncertainty_diagnostics": {
+            "n_total_entries": int(pred_hyb.size),
+            "n_retained_pred_ge_1e4": int(act.sum()),
+            "n_excluded_pred_lt_1e4_or_zero_sd": int(pred_hyb.size - act.sum()),
+            "median_sd": float(np.median(sd_hyb[act])),
+            "median_abs_err": float(np.median(abs_err_hyb[act])),
+            "median_err_over_sd": float(np.median(z_act)),
+            "empirical_95ci_coverage": float(np.mean(z_act <= 1.959964)),
+            "donor_bootstrap_r_ci95": [
+                float(np.percentile(boot_r, 2.5)),
+                float(np.percentile(boot_r, 97.5)),
+            ],
+            "donor_bootstrap_sd_err_rho_ci95": [
+                float(np.percentile(boot_rho, 2.5)),
+                float(np.percentile(boot_rho, 97.5)),
+            ],
+        },
+        "_arrays": {
+            "ldo_true_rna": true_rna,
+            "ldo_true_cell": true_cell,
+            "ldo_pred_ip": pred_ip,
+            "ldo_pred_hyb": pred_hyb,
+            "ldo_cv_hyb": cv_hyb,
+            "ldo_pred_gb": pred_gb,
+            "ldo_cv_gb": cv_gb,
+        },
     }
     print(
         f"[B7] LDO pseudobulk (n={len(sample_labels)} donor-tissue pairs across "
@@ -821,7 +906,7 @@ def main() -> None:
                 backend="torch_cuda",
                 compute_cv=False,
                 n_jobs=args.n_jobs,
-                repeats=1,
+                repeats=repeats,
                 keep_cell_type_z=False,
             )
             rows.append(r_bp_cu)
@@ -863,6 +948,8 @@ def main() -> None:
             )
 
     bio = _biological_validation(th_hyb_cu, ct_names, meta_cohort)
+    for k_arr, v_arr in lodo.pop("_arrays", {}).items():
+        arrays[k_arr] = v_arr
 
     payload = {
         "benchmark": "B7_gtex_cohort",

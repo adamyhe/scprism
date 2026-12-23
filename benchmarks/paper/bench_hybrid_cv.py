@@ -122,6 +122,109 @@ def _autocorr_summary(draws: np.ndarray, mask: np.ndarray, max_lag: int = 50) ->
     }
 
 
+def _rank_norm_split_rhat_ess(chains: np.ndarray) -> dict[str, Any]:
+    """Vehtari et al. (2021) rank-normalized split-Rhat, bulk ESS, and tail ESS.
+
+    ``chains`` has shape ``(M, T, N, K)`` where ``M`` is the number of independent
+    chains (each already post-burn-in with even length ``T``).
+    """
+    m_orig, t_len, n_samples, n_comp = chains.shape
+    half = t_len // 2
+    # Split each chain in half -> (2*M, half, N, K)
+    split = np.concatenate([chains[:, :half], chains[:, half : 2 * half]], axis=0)
+    m_split, n_draw = split.shape[0], split.shape[1]
+    total = m_split * n_draw
+
+    def _split_rhat_and_ess_1d(x_2d: np.ndarray) -> tuple[float, float]:
+        # x_2d: (m_split, n_draw)
+        chain_means = x_2d.mean(axis=1)
+        chain_vars = x_2d.var(axis=1, ddof=1)
+        w = float(chain_vars.mean())
+        b = float(n_draw * chain_means.var(ddof=1))
+        if w <= 1e-30 and b <= 1e-30:
+            return 1.0, float(total)
+        var_hat = ((n_draw - 1.0) / n_draw) * w + (1.0 / n_draw) * b
+        rhat = float(np.sqrt(max(var_hat / max(w, 1e-30), 1.0)))
+        # Geyer initial positive sequence via FFT autocorrelation per chain
+        fft_len = 1 << int(np.ceil(np.log2(2 * n_draw)))
+        centered = x_2d - chain_means[:, None]
+        f = np.fft.rfft(centered, n=fft_len, axis=1)
+        acov = np.fft.irfft(f * np.conj(f), n=fft_len, axis=1)[:, :n_draw] / n_draw
+        # Combine across chains per Vehtari et al. eq. (10)
+        mean_acov = acov.mean(axis=0)
+        rho_hat = 1.0 - (w - mean_acov) / max(var_hat, 1e-30)
+        rho_hat[0] = 1.0
+        # Pairwise sums P_t = rho_{2t} + rho_{2t+1} until negative
+        max_pairs = (n_draw - 2) // 2
+        tau = -1.0
+        prev_p = float("inf")
+        for t in range(max_pairs):
+            pt = float(rho_hat[2 * t] + rho_hat[2 * t + 1])
+            if pt <= 0.0:
+                break
+            pt = min(pt, prev_p)  # initial monotone sequence
+            prev_p = pt
+            tau += 2.0 * pt
+        tau = max(tau, 1.0)
+        ess = float(total / tau)
+        return rhat, ess
+
+    def _rank_normalize(x_2d: np.ndarray) -> np.ndarray:
+        flat = x_2d.ravel()
+        ranks = stats.rankdata(flat, method="average")
+        u = (ranks - 0.375) / (flat.size + 0.25)
+        return stats.norm.ppf(u).reshape(x_2d.shape)
+
+    rhat_bulk: list[float] = []
+    rhat_folded: list[float] = []
+    ess_bulk: list[float] = []
+    ess_tail: list[float] = []
+    cv_mcse_rel: list[float] = []
+
+    for n in range(n_samples):
+        for k in range(n_comp):
+            x = split[:, :, n, k].astype(np.float64)
+            mean_all = float(x.mean())
+            sd_all = float(x.std(ddof=0))
+            if mean_all < 1e-4 or sd_all <= 1e-12:
+                continue
+            z_bulk = _rank_normalize(x)
+            rh_b, es_b = _split_rhat_and_ess_1d(z_bulk)
+            z_fold = _rank_normalize(np.abs(x - np.median(x)))
+            rh_f, _ = _split_rhat_and_ess_1d(z_fold)
+            # Tail ESS: min of 5% and 95% quantile indicator ESS
+            q05 = np.quantile(x, 0.05)
+            q95 = np.quantile(x, 0.95)
+            _, es_q05 = _split_rhat_and_ess_1d((x <= q05).astype(np.float64))
+            _, es_q95 = _split_rhat_and_ess_1d((x <= q95).astype(np.float64))
+            rhat_bulk.append(rh_b)
+            rhat_folded.append(rh_f)
+            ess_bulk.append(es_b)
+            ess_tail.append(min(es_q05, es_q95))
+            # Split-chain CV Monte Carlo standard error (relative to CV)
+            ch_cvs = x.std(axis=1, ddof=0) / np.maximum(x.mean(axis=1), 1e-300)
+            cv_mcse = float(ch_cvs.std(ddof=1) / np.sqrt(m_split))
+            cv_mcse_rel.append(cv_mcse / max(sd_all / mean_all, 1e-12))
+
+    return {
+        "n_chains": int(m_orig),
+        "n_split_chains": int(m_split),
+        "draws_per_chain": int(t_len),
+        "total_draws": int(total),
+        "n_evaluated": len(rhat_bulk),
+        "rhat_max": float(max(max(rhat_bulk), max(rhat_folded))) if rhat_bulk else float("nan"),
+        "rhat_p95": float(np.percentile(np.maximum(rhat_bulk, rhat_folded), 95))
+        if rhat_bulk
+        else float("nan"),
+        "ess_bulk_min": float(min(ess_bulk)) if ess_bulk else float("nan"),
+        "ess_bulk_median": float(np.median(ess_bulk)) if ess_bulk else float("nan"),
+        "ess_tail_min": float(min(ess_tail)) if ess_tail else float("nan"),
+        "ess_tail_median": float(np.median(ess_tail)) if ess_tail else float("nan"),
+        "cv_mcse_rel_median": float(np.median(cv_mcse_rel)) if cv_mcse_rel else float("nan"),
+        "cv_mcse_rel_max": float(max(cv_mcse_rel)) if cv_mcse_rel else float("nan"),
+    }
+
+
 def _eval_cv_vs_gt(
     mean: np.ndarray,
     cv: np.ndarray,
@@ -129,21 +232,34 @@ def _eval_cv_vs_gt(
     gt_cv: np.ndarray,
     active_mask: np.ndarray,
     subst_mask: np.ndarray,
+    rare_mask: np.ndarray | None = None,
 ) -> dict[str, float]:
     ratios = cv[subst_mask] / gt_cv[subst_mask]
     log_err_sub = np.log(np.maximum(cv[subst_mask], 1e-12)) - np.log(
         np.maximum(gt_cv[subst_mask], 1e-12)
     )
-    rel_err_sub = np.abs(cv[subst_mask] - gt_cv[subst_mask]) / gt_cv[subst_mask]
-    return {
+    signed_rel_sub = (cv[subst_mask] - gt_cv[subst_mask]) / gt_cv[subst_mask]
+    rel_err_sub = np.abs(signed_rel_sub)
+    out = {
         "theta_max_diff": float(np.max(np.abs(mean - gt_mean))),
         "theta_rmse": float(np.sqrt(np.mean((mean - gt_mean) ** 2))),
         "cv_spearman_active": float(stats.spearmanr(cv[active_mask], gt_cv[active_mask]).statistic),
         "cv_median_ratio_subst": float(np.median(ratios)),
         "cv_iqr_ratio_subst": float(np.percentile(ratios, 75) - np.percentile(ratios, 25)),
         "cv_rel_mae_subst": float(np.mean(rel_err_sub)),
+        "cv_signed_rel_bias_subst": float(np.mean(signed_rel_sub)),
         "cv_log_rmse_subst": float(np.sqrt(np.mean(log_err_sub**2))),
     }
+    if rare_mask is not None and np.any(rare_mask):
+        signed_rel_rare = (cv[rare_mask] - gt_cv[rare_mask]) / gt_cv[rare_mask]
+        out["cv_rel_mae_rare"] = float(np.mean(np.abs(signed_rel_rare)))
+        out["cv_signed_rel_bias_rare"] = float(np.mean(signed_rel_rare))
+        out["cv_median_ratio_rare"] = float(np.median(cv[rare_mask] / gt_cv[rare_mask]))
+    else:
+        out["cv_rel_mae_rare"] = float("nan")
+        out["cv_signed_rel_bias_rare"] = float("nan")
+        out["cv_median_ratio_rare"] = float("nan")
+    return out
 
 
 def _run_triton_trace(
@@ -210,7 +326,7 @@ def _run_triton_trace(
 
 
 def _summarize_convergence_regime(
-    gt_draws: np.ndarray,
+    gt_chains: np.ndarray,
     traces_unif: list[np.ndarray],
     traces_map: list[np.ndarray],
     chain_lengths: list[int],
@@ -218,17 +334,21 @@ def _summarize_convergence_regime(
     col_slice: slice | None = None,
 ) -> dict[str, Any]:
     if col_slice is not None:
-        gt_draws = gt_draws[:, :, col_slice]
+        gt_chains = gt_chains[:, :, :, col_slice]
         traces_unif = [t[:, :, col_slice] for t in traces_unif]
         traces_map = [t[:, :, col_slice] for t in traces_map]
 
+    # Pool all dispersed long chains (M, T, N, K) -> (M*T, N, K) for reference moments
+    gt_draws = gt_chains.reshape(-1, gt_chains.shape[2], gt_chains.shape[3])
     gt_mean, gt_cv = _moments_from_trace(gt_draws)
+    rhat_diag = _rank_norm_split_rhat_ess(gt_chains)
     half = gt_draws.shape[0] // 2
     m1, cv1 = _moments_from_trace(gt_draws[:half])
     m2, cv2 = _moments_from_trace(gt_draws[half:])
     active = (gt_mean >= 1e-4) & np.isfinite(gt_cv) & (gt_cv > 0.0)
     subst = (gt_mean >= 0.05) & np.isfinite(gt_cv) & (gt_cv > 0.0)
-    gt_stab = _eval_cv_vs_gt(m1, cv1, m2, cv2, active, subst)
+    rare = (gt_mean >= 1e-4) & (gt_mean < 0.05) & np.isfinite(gt_cv) & (gt_cv > 0.0)
+    gt_stab = _eval_cv_vs_gt(m1, cv1, m2, cv2, active, subst, rare)
 
     trajectory = []
     for it in traj_iters:
@@ -242,8 +362,10 @@ def _summarize_convergence_regime(
                 "iter": int(it),
                 "unif_max_mean": float(np.mean(u_max)),
                 "unif_max_std": float(np.std(u_max)),
+                "unif_max_worst": float(np.max(u_max)),
                 "map_max_mean": float(np.mean(m_max)),
                 "map_max_std": float(np.std(m_max)),
+                "map_max_worst": float(np.max(m_max)),
                 "unif_rmse_mean": float(np.mean(u_rmse)),
                 "map_rmse_mean": float(np.mean(m_rmse)),
             }
@@ -257,7 +379,7 @@ def _summarize_convergence_regime(
             per_seed = []
             for tr in traces:
                 m, cv = _moments_from_trace(tr[idx])
-                per_seed.append(_eval_cv_vs_gt(m, cv, gt_mean, gt_cv, active, subst))
+                per_seed.append(_eval_cv_vs_gt(m, cv, gt_mean, gt_cv, active, subst, rare))
             row: dict[str, Any] = {
                 "chain_length": int(L),
                 "burn_in": int(burn_in),
@@ -280,9 +402,11 @@ def _summarize_convergence_regime(
     return {
         "n_active": int(active.sum()),
         "n_subst": int(subst.sum()),
+        "n_rare": int(rare.sum()),
+        "gt_rhat_ess": rhat_diag,
         "gt_stability_half_vs_half": gt_stab,
-        "autocorr_subst": _autocorr_summary(gt_draws, subst),
-        "autocorr_active": _autocorr_summary(gt_draws, active),
+        "autocorr_subst": _autocorr_summary(gt_chains[0], subst),
+        "autocorr_active": _autocorr_summary(gt_chains[0], active),
         "trajectory": trajectory,
         "curves": curves,
     }
@@ -292,10 +416,10 @@ def _run_map_warmstart_convergence(
     prism,
     scp_ip,
     emb_fp,
-    alpha: float,
+    alphas: tuple[float, ...],
     quick: bool,
 ) -> dict[str, Any]:
-    """Benchmark burn-in & CV convergence vs 100k-iter numerical ground truth on CUDA."""
+    """Benchmark burn-in & CV convergence vs dispersed multi-chain ground truth on CUDA."""
     import torch
 
     from scprism.embedding import _theta_env_from_result
@@ -316,7 +440,9 @@ def _run_map_warmstart_convergence(
         n_sub = n_total
         sub_idx = np.arange(n_total, dtype=int)
 
-    gt_iters = 2_000 if quick else 100_000
+    # 4 dispersed long chains (2 uniform + 2 FP-started) per target & alpha
+    n_gt_chains = 2 if quick else 4
+    gt_iters = 2_000 if quick else 50_000
     gt_burn = 400 if quick else 10_000
     n_seeds = 3 if quick else 10
     short_len = 200 if quick else 1_000
@@ -339,48 +465,14 @@ def _run_map_warmstart_convergence(
     psi_mal_t = torch.as_tensor(psi_mal_sub, device=device, dtype=torch.float32)
     psi_env_t = torch.as_tensor(psi_env, device=device, dtype=torch.float32)
 
-    print(
-        f"[B6-warmstart] Running {gt_iters:,}-iter GT + {n_seeds}x{short_len} traces "
-        f"on N={n_sub} tumors ...",
-        flush=True,
-    )
-
-    # --- 1. Stage-3 Deconvolution ---
     ip_cuda = TorchInstaPrismBackend(device="cuda")
     c_type = psi_env.shape[0] + 1
     theta_unif_dec = torch.full((n_sub, c_type), 1.0 / c_type, device=device, dtype=torch.float32)
     theta_map_dec_np, _ = ip_cuda.run_all_theta_only_tumor(
-        X_sub, psi_mal_sub, psi_env, {"max_iter": 1000, "tol": 1e-6, "alpha": alpha}
+        X_sub, psi_mal_sub, psi_env, {"max_iter": 1000, "tol": 1e-6, "alpha": 1e-8}
     )
     theta_map_dec = torch.as_tensor(theta_map_dec_np, device=device, dtype=torch.float32)
-    gt_dec = _run_triton_trace(
-        X_t,
-        psi_env_t,
-        theta_map_dec,
-        gt_iters,
-        alpha,
-        99999,
-        record_from=gt_burn,
-        psi_mal_t=psi_mal_t,
-    )
-    traces_dec_unif = [
-        _run_triton_trace(
-            X_t, psi_env_t, theta_unif_dec, short_len, alpha, s, psi_mal_t=psi_mal_t
-        )
-        for s in seeds
-    ]
-    traces_dec_map = [
-        _run_triton_trace(
-            X_t, psi_env_t, theta_map_dec, short_len, alpha, s, psi_mal_t=psi_mal_t
-        )
-        for s in seeds
-    ]
-    dec_summary = _summarize_convergence_regime(
-        gt_dec, traces_dec_unif, traces_dec_map, chain_lengths, traj_iters
-    )
-    del gt_dec, traces_dec_unif, traces_dec_map
 
-    # --- 2. Conditional Tumor-Program Embedding (on final converged eta) ---
     k_prog = emb_fp.eta.shape[0]
     k_env = psi_env.shape[0]
     k_total = k_prog + k_env
@@ -392,11 +484,10 @@ def _run_map_warmstart_convergence(
     theta_fixed_np = np.zeros((n_sub, k_total), dtype=np.float64)
     theta_fixed_np[:, k_prog:] = theta_env_sub
 
-    # Compute tightly converged conditional fixed-point MAP on the final eta
     _, theta_map_emb_np, _, _ = ip_cuda.run_all_joint_conditional_stats(
         X_sub,
         phi_emb,
-        {"max_iter": 1000, "tol": 1e-6, "alpha": alpha},
+        {"max_iter": 1000, "tol": 1e-6, "alpha": 1e-8},
         theta_fixed_np,
         fixed_mask_np,
     )
@@ -409,62 +500,130 @@ def _run_map_warmstart_convergence(
     theta_unif_emb_t = torch.as_tensor(theta_unif_emb_np, device=device, dtype=torch.float32)
     theta_map_emb_t = torch.as_tensor(theta_map_emb_np, device=device, dtype=torch.float32)
 
-    gt_emb = _run_triton_trace(
-        X_t,
-        phi_emb_t,
-        theta_map_emb_t,
-        gt_iters,
-        alpha,
-        88888,
-        record_from=gt_burn,
-        fixed_mask_t=fixed_mask_t,
-        tau_t=tau_t,
-    )
-    traces_emb_unif = [
-        _run_triton_trace(
-            X_t,
-            phi_emb_t,
-            theta_unif_emb_t,
-            short_len,
-            alpha,
-            s + 1000,
-            fixed_mask_t=fixed_mask_t,
-            tau_t=tau_t,
+    by_alpha: dict[str, dict[str, Any]] = {}
+    for a_idx, alpha in enumerate(alphas):
+        a_key = f"{alpha:g}"
+        print(
+            f"[B6-warmstart alpha={a_key}] Running {n_gt_chains}x{gt_iters:,}-iter GT "
+            f"+ {n_seeds}x{short_len} traces on N={n_sub} tumors ...",
+            flush=True,
         )
-        for s in seeds
-    ]
-    traces_emb_map = [
-        _run_triton_trace(
-            X_t,
-            phi_emb_t,
-            theta_map_emb_t,
-            short_len,
-            alpha,
-            s + 1000,
-            fixed_mask_t=fixed_mask_t,
-            tau_t=tau_t,
+        # 1. Stage-3 Deconvolution (half uniform-start, half FP-start long reference chains)
+        gt_dec_list = []
+        for ci in range(n_gt_chains):
+            init_c = theta_map_dec if (ci % 2 == 0) else theta_unif_dec
+            gt_dec_list.append(
+                _run_triton_trace(
+                    X_t,
+                    psi_env_t,
+                    init_c,
+                    gt_iters,
+                    alpha,
+                    90000 + 100 * a_idx + ci,
+                    record_from=gt_burn,
+                    psi_mal_t=psi_mal_t,
+                )
+            )
+        gt_dec_chains = np.stack(gt_dec_list, axis=0)
+        del gt_dec_list
+        traces_dec_unif = [
+            _run_triton_trace(
+                X_t, psi_env_t, theta_unif_dec, short_len, alpha, s + 5000 * a_idx, psi_mal_t=psi_mal_t
+            )
+            for s in seeds
+        ]
+        traces_dec_map = [
+            _run_triton_trace(
+                X_t, psi_env_t, theta_map_dec, short_len, alpha, s + 5000 * a_idx, psi_mal_t=psi_mal_t
+            )
+            for s in seeds
+        ]
+        dec_summary = _summarize_convergence_regime(
+            gt_dec_chains, traces_dec_unif, traces_dec_map, chain_lengths, traj_iters
         )
-        for s in seeds
-    ]
-    emb_summary = _summarize_convergence_regime(
-        gt_emb,
-        traces_emb_unif,
-        traces_emb_map,
-        chain_lengths,
-        traj_iters,
-        col_slice=slice(0, k_prog),
-    )
-    print("[B6-warmstart] Done.", flush=True)
+        del gt_dec_chains, traces_dec_unif, traces_dec_map
+
+        # 2. Conditional Tumor-Program Embedding (on final converged eta)
+        gt_emb_list = []
+        for ci in range(n_gt_chains):
+            init_c = theta_map_emb_t if (ci % 2 == 0) else theta_unif_emb_t
+            gt_emb_list.append(
+                _run_triton_trace(
+                    X_t,
+                    phi_emb_t,
+                    init_c,
+                    gt_iters,
+                    alpha,
+                    80000 + 100 * a_idx + ci,
+                    record_from=gt_burn,
+                    fixed_mask_t=fixed_mask_t,
+                    tau_t=tau_t,
+                )
+            )
+        gt_emb_chains = np.stack(gt_emb_list, axis=0)
+        del gt_emb_list
+        traces_emb_unif = [
+            _run_triton_trace(
+                X_t,
+                phi_emb_t,
+                theta_unif_emb_t,
+                short_len,
+                alpha,
+                s + 1000 + 5000 * a_idx,
+                fixed_mask_t=fixed_mask_t,
+                tau_t=tau_t,
+            )
+            for s in seeds
+        ]
+        traces_emb_map = [
+            _run_triton_trace(
+                X_t,
+                phi_emb_t,
+                theta_map_emb_t,
+                short_len,
+                alpha,
+                s + 1000 + 5000 * a_idx,
+                fixed_mask_t=fixed_mask_t,
+                tau_t=tau_t,
+            )
+            for s in seeds
+        ]
+        emb_summary = _summarize_convergence_regime(
+            gt_emb_chains,
+            traces_emb_unif,
+            traces_emb_map,
+            chain_lengths,
+            traj_iters,
+            col_slice=slice(0, k_prog),
+        )
+        del gt_emb_chains, traces_emb_unif, traces_emb_map
+        by_alpha[a_key] = {
+            "alpha": float(alpha),
+            "deconvolution": dec_summary,
+            "embedding": emb_summary,
+        }
+        print(
+            f"[B6-warmstart alpha={a_key}] Done. "
+            f"deconv Rhat_max={dec_summary['gt_rhat_ess']['rhat_max']:.4f}, "
+            f"embed Rhat_max={emb_summary['gt_rhat_ess']['rhat_max']:.4f}",
+            flush=True,
+        )
+
+    primary_key = f"{alphas[0]:g}"
     return {
+        "primary_alpha": float(alphas[0]),
+        "alphas": [float(a) for a in alphas],
         "n_samples": int(n_sub),
         "sample_indices": [int(i) for i in sub_idx],
         "purity_range": [float(purity[sub_idx].min()), float(purity[sub_idx].max())],
+        "n_gt_chains": int(n_gt_chains),
         "gt_chain_length": int(gt_iters),
         "gt_burn_in": int(gt_burn),
-        "gt_draws": int(gt_iters - gt_burn),
+        "gt_draws_total": int(n_gt_chains * (gt_iters - gt_burn)),
         "n_seeds": int(n_seeds),
-        "deconvolution": dec_summary,
-        "embedding": emb_summary,
+        "deconvolution": by_alpha[primary_key]["deconvolution"],
+        "embedding": by_alpha[primary_key]["embedding"],
+        "by_alpha": by_alpha,
     }
 
 
@@ -503,6 +662,14 @@ def main(argv: list[str] | None = None) -> int:
         hybrid_exact_opts = dict(
             chain_length=60, burn_in=10, thinning=1, allocation_sampler="exact", seed=hybrid_seed
         )
+        hybrid_exact_alpha1_opts = dict(
+            chain_length=60,
+            burn_in=10,
+            thinning=1,
+            allocation_sampler="exact",
+            seed=hybrid_seed,
+            alpha=float(gibbs_ctrl["alpha"]),
+        )
         hybrid_exact_1000_opts = dict(
             chain_length=100, burn_in=10, thinning=1, allocation_sampler="exact", seed=hybrid_seed
         )
@@ -511,6 +678,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         hybrid_exact_opts = dict(allocation_sampler="exact", seed=hybrid_seed)
+        hybrid_exact_alpha1_opts = dict(
+            allocation_sampler="exact", seed=hybrid_seed, alpha=float(gibbs_ctrl["alpha"])
+        )
         hybrid_exact_1000_opts = dict(
             chain_length=1000, allocation_sampler="exact", seed=hybrid_seed
         )
@@ -537,7 +707,7 @@ def main(argv: list[str] | None = None) -> int:
     # --- Part A: Main Deconvolution (Pure IP vs Hybrid compute_cv=True vs Full BP Exact) ---
     deconv_specs: list[tuple[str, str, str, bool, dict[str, Any] | None, int, bool]] = [
         ("ip_cpu_8t", "instaprism", "numpy", False, None, reps, True),
-        ("hybrid_exact_cpu_8t", "instaprism", "numpy", True, hybrid_exact_opts, 1, False),
+        ("hybrid_exact_cpu_8t", "instaprism", "numpy", True, hybrid_exact_opts, reps, True),
     ]
     if has_cuda:
         deconv_specs.extend(
@@ -549,6 +719,15 @@ def main(argv: list[str] | None = None) -> int:
                     "torch_cuda",
                     True,
                     hybrid_exact_opts,
+                    reps,
+                    True,
+                ),
+                (
+                    "hybrid_exact_alpha1_cuda",
+                    "instaprism",
+                    "torch_cuda",
+                    True,
+                    hybrid_exact_alpha1_opts,
                     reps,
                     True,
                 ),
@@ -570,7 +749,7 @@ def main(argv: list[str] | None = None) -> int:
                     reps,
                     True,
                 ),
-                ("full_bp_exact_cuda", "bayesprism", "torch_cuda", False, exact_opts, 1, True),
+                ("full_bp_exact_cuda", "bayesprism", "torch_cuda", False, exact_opts, reps, True),
             ]
         )
 
@@ -653,7 +832,7 @@ def main(argv: list[str] | None = None) -> int:
 
     embed_specs: list[tuple[str, str, str, bool, dict[str, Any] | None, int, bool]] = [
         ("fp_cpu_8t", "fixed_point", "numpy", False, None, reps, True),
-        ("hybrid_exact_cpu_8t", "fixed_point", "numpy", True, hybrid_exact_opts, 1, False),
+        ("hybrid_exact_cpu_8t", "fixed_point", "numpy", True, hybrid_exact_opts, reps, True),
     ]
     if has_cuda:
         embed_specs.extend(
@@ -665,6 +844,15 @@ def main(argv: list[str] | None = None) -> int:
                     "torch_cuda",
                     True,
                     hybrid_exact_opts,
+                    reps,
+                    True,
+                ),
+                (
+                    "hybrid_exact_alpha1_cuda",
+                    "fixed_point",
+                    "torch_cuda",
+                    True,
+                    hybrid_exact_alpha1_opts,
                     reps,
                     True,
                 ),
@@ -686,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
                     reps,
                     True,
                 ),
-                ("full_gibbs_exact_cuda", "gibbs", "torch_cuda", False, exact_opts, 1, False),
+                ("full_gibbs_exact_cuda", "gibbs", "torch_cuda", False, exact_opts, reps, True),
             ]
         )
 
@@ -763,14 +951,16 @@ def main(argv: list[str] | None = None) -> int:
                     arrays[f"embed__{lbl}__omega_cv"], full_emb_cv, full_emb_omega
                 )
 
-    # --- Part C: MAP Warm-Start Burn-In & CV Convergence vs 100,000-Iter Ground Truth ---
+    # --- Part C: Warm-Start Burn-In & CV Convergence vs Dispersed Multi-Chain GT ---
     warmstart_conv: dict[str, Any] | None = None
     if has_cuda and scp_for_embed is not None and fp_emb_for_conv is not None:
+        fixture_alpha = float(gibbs_ctrl.get("alpha", 1.0))
+        alphas = (1e-8, fixture_alpha) if abs(fixture_alpha - 1e-8) > 1e-12 else (1e-8,)
         warmstart_conv = _run_map_warmstart_convergence(
             prism=prism,
             scp_ip=scp_for_embed,
             emb_fp=fp_emb_for_conv,
-            alpha=float(gibbs_ctrl.get("alpha", 1e-8)),
+            alphas=alphas,
             quick=quick,
         )
 

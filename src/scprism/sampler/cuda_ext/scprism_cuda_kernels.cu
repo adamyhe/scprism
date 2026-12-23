@@ -98,8 +98,8 @@ struct Xoshiro256PP {
         return r * cos(theta);
     }
 
-    __device__ double next_gamma(double shape) {
-        if (shape <= 0.0) return 0.0;
+    __device__ double next_log_gamma(double shape) {
+        if (shape <= 0.0) return -INFINITY;
         bool small_a = shape < 1.0;
         double aa = small_a ? (shape + 1.0) : shape;
         double d = aa - (1.0 / 3.0);
@@ -130,11 +130,12 @@ struct Xoshiro256PP {
                 break;
             }
         }
+        double lg = log(out);
         if (small_a) {
             double ub = u01();
-            out *= exp(log(ub) / shape);
+            lg += log(ub) / shape;
         }
-        return out;
+        return lg;
     }
 };
 
@@ -702,27 +703,28 @@ __global__ void gibbs_shared_kernel(
         if (tid == 0) {
             if (conditional) {
                 const T* tf = theta_fixed_nk + static_cast<size_t>(n) * k_cnt;
-                if (s_tau > 0.0) {
-                    double g_sum = 0.0;
+                if (s_tau > 0.0 && s_n_free > 0) {
+                    double max_lg = -INFINITY;
                     for (int k = 0; k < k_cnt; ++k) {
                         if (!fixed_mask[k]) {
-                            double gk = rng_theta.next_gamma(s_znk[k] + alpha);
-                            s_theta[k] = gk;
-                            g_sum += gk;
+                            double lg = rng_theta.next_log_gamma(s_znk[k] + alpha);
+                            s_theta[k] = lg;
+                            if (lg > max_lg) max_lg = lg;
                         } else {
                             s_theta[k] = static_cast<double>(tf[k]);
                         }
                     }
-                    if (g_sum > 0.0) {
-                        double sc = s_tau / g_sum;
-                        for (int k = 0; k < k_cnt; ++k) {
-                            if (!fixed_mask[k]) s_theta[k] *= sc;
+                    double g_sum = 0.0;
+                    for (int k = 0; k < k_cnt; ++k) {
+                        if (!fixed_mask[k]) {
+                            double ek = exp(s_theta[k] - max_lg);
+                            s_theta[k] = ek;
+                            g_sum += ek;
                         }
-                    } else {
-                        double fb = (s_n_free > 0) ? (s_tau / static_cast<double>(s_n_free)) : 0.0;
-                        for (int k = 0; k < k_cnt; ++k) {
-                            if (!fixed_mask[k]) s_theta[k] = fb;
-                        }
+                    }
+                    double sc = s_tau / g_sum;
+                    for (int k = 0; k < k_cnt; ++k) {
+                        if (!fixed_mask[k]) s_theta[k] *= sc;
                     }
                 } else {
                     for (int k = 0; k < k_cnt; ++k) {
@@ -730,19 +732,20 @@ __global__ void gibbs_shared_kernel(
                     }
                 }
             } else {
+                double max_lg = -INFINITY;
+                for (int k = 0; k < k_cnt; ++k) {
+                    double lg = rng_theta.next_log_gamma(s_znk[k] + alpha);
+                    s_theta[k] = lg;
+                    if (lg > max_lg) max_lg = lg;
+                }
                 double g_sum = 0.0;
                 for (int k = 0; k < k_cnt; ++k) {
-                    double gk = rng_theta.next_gamma(s_znk[k] + alpha);
-                    s_theta[k] = gk;
-                    g_sum += gk;
+                    double ek = exp(s_theta[k] - max_lg);
+                    s_theta[k] = ek;
+                    g_sum += ek;
                 }
-                if (g_sum > 0.0) {
-                    double inv_g = 1.0 / g_sum;
-                    for (int k = 0; k < k_cnt; ++k) s_theta[k] *= inv_g;
-                } else {
-                    double inv_k = 1.0 / static_cast<double>(k_cnt);
-                    for (int k = 0; k < k_cnt; ++k) s_theta[k] = inv_k;
-                }
+                double inv_g = 1.0 / g_sum;
+                for (int k = 0; k < k_cnt; ++k) s_theta[k] *= inv_g;
             }
 
             if (retain) {
@@ -931,19 +934,20 @@ __global__ void gibbs_tumor_theta_kernel(
         __syncthreads();
 
         if (tid == 0) {
+            double max_lg = -INFINITY;
+            for (int k = 0; k < k_cnt; ++k) {
+                double lg = rng_theta.next_log_gamma(s_znk[k] + alpha);
+                s_theta[k] = lg;
+                if (lg > max_lg) max_lg = lg;
+            }
             double g_sum = 0.0;
             for (int k = 0; k < k_cnt; ++k) {
-                double gk = rng_theta.next_gamma(s_znk[k] + alpha);
-                s_theta[k] = gk;
-                g_sum += gk;
+                double ek = exp(s_theta[k] - max_lg);
+                s_theta[k] = ek;
+                g_sum += ek;
             }
-            if (g_sum > 0.0) {
-                double inv_g = 1.0 / g_sum;
-                for (int k = 0; k < k_cnt; ++k) s_theta[k] *= inv_g;
-            } else {
-                double inv_k = 1.0 / static_cast<double>(k_cnt);
-                for (int k = 0; k < k_cnt; ++k) s_theta[k] = inv_k;
-            }
+            double inv_g = 1.0 / g_sum;
+            for (int k = 0; k < k_cnt; ++k) s_theta[k] *= inv_g;
             if (retain) {
                 for (int k = 0; k < k_cnt; ++k) {
                     double tk = s_theta[k];

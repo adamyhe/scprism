@@ -306,14 +306,14 @@ def _method_options(
     return None
 
 
-# Default Gibbs schedule for MAP-warm-started hybrid ``compute_cv=True`` passes.
-# Because fixed-point deconvolution / embedding solves for the MAP estimate of
-# the log-concave unimodal posterior (Dirichlet alpha=1), initializing the Gibbs
-# chain directly at the MAP eliminates the long uniform-start burn-in: 50 burn-in
-# iterations plus 500 consecutive post-burn-in draws (550 total, thinning=1)
-# matches the CV accuracy of a standard 1,000-iteration uniform-start chain
-# (burn_in=500, thinning=2) in ~1.8x fewer iterations. Callers wanting tighter
-# CVs (~26% lower relative error at the same 1,000-iteration runtime) can pass
+# Default Gibbs schedule for warm-started hybrid ``compute_cv=True`` passes.
+# Fixed-point deconvolution / embedding maximizes the concave uniform-prior
+# (alpha=1) log-likelihood for its offset profiles; initializing the final
+# conditional Gibbs chain at that finite-iteration estimate reduces the early
+# transient on bulk cohorts, so 50 burn-in iterations plus 500 consecutive
+# post-burn-in draws (550 total, thinning=1) empirically matches the CV error
+# of a 1,000-iteration uniform-start chain (burn_in=500, thinning=2) on
+# TCGA-GBM. Callers wanting lower Monte Carlo variance can pass
 # ``cv_inference_options={"chain_length": 1000}``.
 HYBRID_CV_DEFAULT_OPTIONS: dict[str, object] = {
     "chain_length": 550,

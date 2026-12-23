@@ -364,6 +364,8 @@ def _prepare_brca_inputs(
         "primary_ids": prim_ids,
         "primary_pam50": prim_pam50,
         "normal_ids": norm_ids,
+        "ref_raw": ref_csr,
+        "raw_genes": tuple(genes_pos),
     }
     return prism_tumors, prism_normals, collapse_info, cohort_meta, ref_pc, pc_genes, meta
 
@@ -625,9 +627,7 @@ def _leave_patient_out_pseudobulk(
     cs_labels = meta["celltype_minor"].astype(str).to_numpy()
     all_cts = sorted(np.unique(ct_labels).tolist())
     ct_to_idx = {c: i for i, c in enumerate(all_cts)}
-
-    # Precompute per-cell total UMIs on the filtered protein-coding gene set
-    cell_umis = np.asarray(ref_pc.sum(axis=1), dtype=np.float64).ravel()
+    raw_gene_idx = {g: i for i, g in enumerate(pc_genes)}
 
     skf = StratifiedKFold(n_splits=min(n_folds, len(uniq_pats)), shuffle=True, random_state=seed)
     true_rna_list: list[np.ndarray] = []
@@ -638,39 +638,67 @@ def _leave_patient_out_pseudobulk(
     pred_gb_list: list[np.ndarray] = []
     cv_gb_list: list[np.ndarray] = []
     held_patients: list[str] = []
+    fold_gene_counts: list[int] = []
 
     for fold_idx, (tr_idx, te_idx) in enumerate(skf.split(uniq_pats, pat_subs)):
         te_pats = [uniq_pats[i] for i in te_idx]
         tr_mask = ~np.isin(patients, te_pats)
 
+        # Training-fold-only gene cleanup & protein-coding selection (zero leakage)
+        ref_tr_raw = ref_pc[tr_mask].tocsr()
+        ref_tr_clean, tr_clean_genes = pp.cleanup_genes(
+            ref_tr_raw,
+            pc_genes,
+            input_type="count.matrix",
+            species="hs",
+            gene_group=["Rb", "Mrp", "other_Rb", "chrM", "MALAT1", "chrX", "chrY"],
+            exp_cells=5,
+        )
+        ref_tr_pc, fold_pc_genes = pp.select_gene_type(
+            ref_tr_clean, tr_clean_genes, gene_type=["protein_coding"]
+        )
+        ref_tr_pc = sp.csr_matrix(ref_tr_pc, dtype=np.float32)
+        fold_col_idx = np.array([raw_gene_idx[g] for g in fold_pc_genes], dtype=np.int64)
+
         # Build natural patient pseudobulks from held-out patients only
-        pb_rows = np.zeros((len(te_pats), ref_pc.shape[1]), dtype=np.float64)
-        fold_true_rna = np.zeros((len(te_pats), len(all_cts)), dtype=np.float64)
-        fold_true_cell = np.zeros((len(te_pats), len(all_cts)), dtype=np.float64)
+        pb_rows = np.zeros((len(te_pats), len(fold_pc_genes)), dtype=np.float64)
+        pat_masks: list[np.ndarray] = []
         for pi, pat in enumerate(te_pats):
             pmask = patients == pat
-            pb_rows[pi] = np.asarray(ref_pc[pmask].sum(axis=0), dtype=np.float64).ravel()
+            pat_masks.append(pmask)
+            pb_rows[pi] = np.asarray(
+                ref_pc[pmask][:, fold_col_idx].sum(axis=0), dtype=np.float64
+            ).ravel()
+
+        prism_fold = Prism.from_counts(
+            reference=ref_tr_pc,
+            cell_type_labels=ct_labels[tr_mask],
+            cell_state_labels=cs_labels[tr_mask],
+            mixture=pb_rows,
+            ref_gene_names=fold_pc_genes,
+            mixture_gene_names=fold_pc_genes,
+            sample_names=te_pats,
+            key="Cancer Epithelial",
+            outlier_cut=0.01,
+            outlier_fraction=0.1,
+        )
+        final_genes = list(prism_fold.phi_cell_state.gene_names)
+        fold_gene_counts.append(len(final_genes))
+        final_raw_idx = np.array([raw_gene_idx[g] for g in final_genes], dtype=np.int64)
+
+        fold_true_rna = np.zeros((len(te_pats), len(all_cts)), dtype=np.float64)
+        fold_true_cell = np.zeros((len(te_pats), len(all_cts)), dtype=np.float64)
+        for pi, pmask in enumerate(pat_masks):
             p_cts = ct_labels[pmask]
-            p_umis = cell_umis[pmask]
+            p_umis = np.asarray(
+                ref_pc[pmask][:, final_raw_idx].sum(axis=1), dtype=np.float64
+            ).ravel()
             tot_umi = float(p_umis.sum())
             tot_cells = float(pmask.sum())
             for c_name, ci in ct_to_idx.items():
                 cm = p_cts == c_name
                 fold_true_rna[pi, ci] = float(p_umis[cm].sum()) / max(tot_umi, 1.0)
                 fold_true_cell[pi, ci] = float(cm.sum()) / max(tot_cells, 1.0)
-
-        prism_fold = Prism.from_counts(
-            reference=ref_pc[tr_mask].tocsr(),
-            cell_type_labels=ct_labels[tr_mask],
-            cell_state_labels=cs_labels[tr_mask],
-            mixture=pb_rows,
-            ref_gene_names=pc_genes,
-            mixture_gene_names=pc_genes,
-            sample_names=te_pats,
-            key="Cancer Epithelial",
-            outlier_cut=0.01,
-            outlier_fraction=0.1,
-        )
         res_ip = prism_fold.run(
             method="instaprism",
             backend="torch_cuda",
@@ -735,11 +763,27 @@ def _leave_patient_out_pseudobulk(
     sd_hyb = cv_hyb * pred_hyb
     act = (pred_hyb >= 1e-4) & np.isfinite(sd_hyb) & (sd_hyb > 0)
     err_sd_rho = float(stats.spearmanr(sd_hyb[act], abs_err_hyb[act]).statistic)
+    z_act = abs_err_hyb[act] / sd_hyb[act]
+
+    # Patient-level cluster bootstrap 95% CIs (1,000 resamples)
+    boot_rng = np.random.default_rng(seed + 999)
+    n_p = true_rna.shape[0]
+    boot_r: list[float] = []
+    boot_rho: list[float] = []
+    for _ in range(1000):
+        idx_b = boot_rng.integers(0, n_p, size=n_p)
+        boot_r.append(float(stats.pearsonr(pred_hyb[idx_b].ravel(), true_rna[idx_b].ravel()).statistic))
+        p_b, e_b, s_b = pred_hyb[idx_b], abs_err_hyb[idx_b], sd_hyb[idx_b]
+        m_b = (p_b >= 1e-4) & np.isfinite(s_b) & (s_b > 0)
+        if m_b.sum() > 2:
+            boot_rho.append(float(stats.spearmanr(s_b[m_b], e_b[m_b]).statistic))
 
     out = {
         "n_patients": len(held_patients),
         "n_cell_types": len(all_cts),
         "cell_types": all_cts,
+        "fold_gene_counts": fold_gene_counts,
+        "training_fold_only_gene_filter": True,
         "vs_true_rna_fraction": {
             "instaprism_cuda": accuracy_metrics(pred_ip, true_rna),
             "hybrid_exact_cuda": accuracy_metrics(pred_hyb, true_rna),
@@ -755,6 +799,32 @@ def _leave_patient_out_pseudobulk(
             "substantial_005": _cv_metrics(cv_hyb, cv_gb, pred_gb, 0.05),
         },
         "uncertainty_error_spearman_rho": err_sd_rho,
+        "uncertainty_diagnostics": {
+            "n_total_entries": int(pred_hyb.size),
+            "n_retained_pred_ge_1e4": int(act.sum()),
+            "n_excluded_pred_lt_1e4_or_zero_sd": int(pred_hyb.size - act.sum()),
+            "median_sd": float(np.median(sd_hyb[act])),
+            "median_abs_err": float(np.median(abs_err_hyb[act])),
+            "median_err_over_sd": float(np.median(z_act)),
+            "empirical_95ci_coverage": float(np.mean(z_act <= 1.959964)),
+            "patient_bootstrap_r_ci95": [
+                float(np.percentile(boot_r, 2.5)),
+                float(np.percentile(boot_r, 97.5)),
+            ],
+            "patient_bootstrap_sd_err_rho_ci95": [
+                float(np.percentile(boot_rho, 2.5)),
+                float(np.percentile(boot_rho, 97.5)),
+            ],
+        },
+        "_arrays": {
+            "lpo_true_rna": true_rna,
+            "lpo_true_cell": true_cell,
+            "lpo_pred_ip": pred_ip,
+            "lpo_pred_hyb": pred_hyb,
+            "lpo_cv_hyb": cv_hyb,
+            "lpo_pred_gb": pred_gb,
+            "lpo_cv_gb": cv_gb,
+        },
     }
     print(
         f"[B8] LPO pseudobulk (n={len(held_patients)} patients): "
@@ -862,7 +932,7 @@ def main() -> None:
             backend="torch_cuda",
             compute_cv=False,
             n_jobs=args.n_jobs,
-            repeats=1,
+            repeats=repeats,
         )
         deconv_rows.append(r_d_bp)
         arrays["deconv__bayesprism_exact_cuda__theta"] = th_d_bp
@@ -968,7 +1038,7 @@ def main() -> None:
             compute_cv=False,
             cycle=cycle,
             n_jobs=args.n_jobs,
-            repeats=1,
+            repeats=repeats,
         )
         embed_rows.append(r_e_gb)
         arrays["embed__full_gibbs_exact_cuda__omega"] = np.asarray(
@@ -1042,11 +1112,13 @@ def main() -> None:
         ct_names,
     )
     lpo_val = _leave_patient_out_pseudobulk(
-        ref_pc,
-        pc_genes,
+        cohort_meta["ref_raw"],
+        cohort_meta["raw_genes"],
         wu_meta,
         n_jobs=args.n_jobs,
     )
+    for k_arr, v_arr in lpo_val.pop("_arrays", {}).items():
+        arrays[k_arr] = v_arr
 
     pam50_val = _pam50_validation(
         np.asarray(emb_cu.omega, dtype=np.float64),

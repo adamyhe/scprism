@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
                     dict(gibbs_ctrl, allocation_sampler="exact"),
                     args.n_jobs,
                     True,
-                    1 if cycle >= 20 else repeats,
+                    repeats,
                 ),
                 (
                     "bayesprism_poisson_cuda",
@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
                     dict(gibbs_ctrl, allocation_sampler="poisson"),
                     args.n_jobs,
                     False,
-                    1 if cycle >= 20 else repeats,
+                    repeats,
                 ),
             ]
         )

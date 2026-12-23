@@ -387,10 +387,10 @@ def learn_embedding(
             selected_cv_opts: Mapping[str, object] | None = _hybrid_cv_options(
                 cv_inference_options
             )
-            # Solve the exact conditional fixed-point MAP on the final converged
-            # ``eta_post`` (not the pre-M-step ``omega``) to tight tolerance so
-            # correlated malignant programs start directly in the stationary
-            # mode while leaving ``omega`` unchanged.
+            # Solve the conditional fixed-point estimate on the final converged
+            # ``eta_post`` (not the pre-M-step ``omega``) to tight tolerance to
+            # warm-start the conditional Gibbs chain while leaving ``omega``
+            # unchanged for R BayesPrism convention parity.
             map_opts = dict(normalized_inference)
             map_opts["max_iter"] = max(1000, int(map_opts.get("max_iter", 1000)))
             prev_tol = float(map_opts.get("tol", 0.0))

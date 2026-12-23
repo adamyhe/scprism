@@ -440,3 +440,71 @@ def test_large_k_sorted_order_theta_init():
             float(np.max(np.abs(th_unif - theta_true))) * 0.4
         )
 
+
+def _assert_conditional_small_alpha_exact(backend) -> None:
+    """Verify underflow-free Dirichlet sampling when all free reads are zero at alpha=1e-8.
+
+    Constructs three samples sharing profiles [[.6, .4], [.4, .6], [.5, .5]] with
+    component 2 fixed:
+      - Sample 0: tau = 0.001, X = (50, 50) -> true free CVs exceed 0.999998 (all-zero free
+        reads occur ~90% of sweeps; naive Gamma(1e-8) underflows to 0 and gives CV ~0.30).
+      - Sample 1: tau = 0.5, X = (50, 0) -> mixed nonzero/zero free counts, mass = 0.5.
+      - Sample 2: tau = 0.0, X = (50, 50) -> zero residual mass, free weights strictly 0.
+    """
+    X = np.array([[50.0, 50.0], [50.0, 0.0], [50.0, 50.0]], dtype=np.float64)
+    phi = np.array([[0.6, 0.4], [0.4, 0.6], [0.5, 0.5]], dtype=np.float64)
+    fixed_mask = np.array([False, False, True], dtype=bool)
+    theta_fixed = np.array(
+        [[0.0, 0.0, 0.999], [0.0, 0.0, 0.5], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
+    opts = dict(
+        chain_length=2550,
+        burn_in=50,
+        thinning=1,
+        alpha=1e-8,
+        seed=123,
+        allocation_sampler="exact",
+    )
+    _, theta, theta_cv, _ = backend.run_all_joint_conditional(
+        X, phi, opts, theta_fixed, fixed_mask
+    )
+    assert np.all(np.isfinite(theta))
+    # Mass conservation across all three regimes
+    np.testing.assert_allclose(theta[0, :2].sum(), 0.001, atol=1e-5)
+    np.testing.assert_allclose(theta[1, :2].sum(), 0.5, atol=1e-5)
+    np.testing.assert_allclose(theta[2, :2], 0.0, atol=1e-7)
+    np.testing.assert_allclose(theta[:, 2], theta_fixed[:, 2], atol=1e-6)
+    # Sample 0: true CV > 0.999998; without log-space Gamma fix CV collapses to ~0.30
+    assert np.all(np.isfinite(theta_cv[0, :2]))
+    assert float(theta_cv[0, 0]) > 0.90 and float(theta_cv[0, 1]) > 0.90
+    assert abs(float(theta[0, 0]) - 0.0005) < 0.00015
+    # Sample 1: mixed nonzero/zero free counts conserve mass with finite theta
+    assert np.all(np.isfinite(theta[1]))
+    assert np.isfinite(theta_cv[1, 0]) or np.isfinite(theta_cv[1, 1])
+
+
+@pytest.mark.parametrize("use_numba", [True, False])
+def test_conditional_small_alpha_no_underflow_numpy(use_numba: bool):
+    _assert_conditional_small_alpha_exact(NumpyGibbsBackend(use_numba=use_numba))
+
+
+@pytest.mark.torch
+@torch_only
+def test_conditional_small_alpha_no_underflow_torch_cpu():
+    _assert_conditional_small_alpha_exact(TorchGibbsBackend(device="cpu"))
+
+
+@pytest.mark.torch
+@pytest.mark.skipif(not _TRITON_AVAILABLE, reason="Triton CUDA unavailable")
+def test_conditional_small_alpha_no_underflow_triton():
+    _assert_conditional_small_alpha_exact(
+        TorchGibbsBackend(device="cuda", use_triton=True, use_cuda_ext=False)
+    )
+
+
+@pytest.mark.torch
+@pytest.mark.skipif(not _CUDA_EXT_READY, reason="CUDA C++ extension unavailable")
+def test_conditional_small_alpha_no_underflow_cuda_ext():
+    _assert_conditional_small_alpha_exact(TorchGibbsBackend(device="cuda", use_cuda_ext=True))
+
+

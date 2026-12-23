@@ -18,6 +18,38 @@ from .triton_gibbs import _iteration_seeds, triton_dirichlet_step, triton_gibbs_
 
 if _TORCH_AVAILABLE:
 
+    def _sample_dirichlet_torch(
+        shapes: "torch.Tensor",
+        scale: "torch.Tensor | float" = 1.0,
+    ) -> "torch.Tensor":
+        """Sample ``scale * Dirichlet(shapes)`` row-wise without small-shape underflow."""
+        out_dtype = shapes.dtype
+        gammas = torch._standard_gamma(shapes)
+        gamma_sum = gammas.sum(dim=1, keepdim=True)
+        # Rows where every component has shape < 1 (or sum underflowed) use exact
+        # log-space Marsaglia-Tsang boost: log G_a = log G_{a+1} + log(U) / a.
+        all_small = (shapes < 1.0).all(dim=1)
+        bad = (gamma_sum.squeeze(1) <= 0.0) | all_small
+        if bad.any():
+            work_dtype = torch.float32 if shapes.device.type == "mps" else torch.float64
+            s_bad = shapes[bad].to(work_dtype)
+            small = s_bad < 1.0
+            base_s = torch.where(small, s_bad + 1.0, s_bad)
+            base = torch._standard_gamma(base_s)
+            u = 1.0 - torch.rand_like(s_bad)
+            log_g = torch.log(base.clamp(min=1e-30)) + torch.where(
+                small, torch.log(u) / torch.where(small, s_bad, torch.ones_like(s_bad)), 0.0
+            )
+            e = torch.exp(log_g - log_g.max(dim=1, keepdim=True).values)
+            repaired = (e / e.sum(dim=1, keepdim=True)).to(out_dtype)
+            res = gammas / gamma_sum.clamp(min=1e-30)
+            res[bad] = repaired
+        else:
+            res = gammas / gamma_sum
+        if isinstance(scale, torch.Tensor):
+            return res * scale.to(out_dtype)
+        return res if scale == 1.0 else res * scale
+
     def _gibbs_joint_iteration(
         phi_T: "torch.Tensor",  # (G, K), fixed for the whole chain
         X: "torch.Tensor",  # (N, G), fixed for the whole chain
@@ -79,10 +111,9 @@ if _TORCH_AVAILABLE:
             p_rem -= probs[:, :, k]
         Z_n[:, :, K - 1] = remaining
 
-        # Theta update via Gamma / Dirichlet trick
+        # Theta update via Gamma / Dirichlet trick (underflow-safe)
         Z_nk = Z_n.sum(dim=1)  # (N, K)
-        gammas = torch._standard_gamma(Z_nk + alpha)
-        theta.copy_(gammas / gammas.sum(dim=1, keepdim=True))
+        theta.copy_(_sample_dirichlet_torch(Z_nk + alpha, 1.0))
 
     def _fused_gibbs_chain(
         X: "torch.Tensor",
@@ -285,20 +316,12 @@ if _TORCH_AVAILABLE:
                     n_retained += 1
             else:
                 if conditional is None:
-                    gammas = torch._standard_gamma(Z_nk.to(torch.float32).add_(alpha))
-                    gamma_sum = gammas.sum(dim=1, keepdim=True)
-                    pos = gamma_sum > 0
-                    gammas.div_(gamma_sum.clamp_(min=1e-30))
-                    theta.copy_(torch.where(pos, gammas, 1.0 / K))
+                    theta.copy_(_sample_dirichlet_torch(Z_nk.to(torch.float32).add_(alpha), 1.0))
                 elif tau_has_free:
                     assert free_sel is not None
-                    gammas = torch._standard_gamma(
-                        Z_nk[:, free_sel].to(torch.float32).add_(alpha)
+                    theta[:, free_sel] = _sample_dirichlet_torch(
+                        Z_nk[:, free_sel].to(torch.float32).add_(alpha), tau32
                     )
-                    gamma_sum = gammas.sum(dim=1, keepdim=True)
-                    pos = gamma_sum > 0
-                    gammas.mul_(tau32).div_(gamma_sum.clamp_(min=1e-30))
-                    theta[:, free_sel] = torch.where(pos, gammas, tau32 / K_free)
                 else:
                     assert free_sel is not None
                     theta[:, free_sel] = 0.0
@@ -686,8 +709,7 @@ if _TORCH_AVAILABLE:
                 Z_n = torch.poisson(probs)
                 del probs  # or it stays live across the accumulate below
                 Z_nk = Z_n.sum(dim=1)  # (N, K)
-                gammas = torch._standard_gamma(Z_nk + alpha)
-                theta = gammas / gammas.sum(dim=1, keepdim=True)
+                theta = _sample_dirichlet_torch(Z_nk + alpha, 1.0)
             else:
                 _gibbs_joint_iteration(phi_T, X, alpha, theta, Z_n, remaining, p_rem)
 
@@ -814,8 +836,7 @@ if _TORCH_AVAILABLE:
                 Z_nk[:, K - 1] = remaining.sum(dim=1)
                 del probs
 
-            gammas = torch._standard_gamma(Z_nk + alpha)
-            theta = gammas / gammas.sum(dim=1, keepdim=True)
+            theta = _sample_dirichlet_torch(Z_nk + alpha, 1.0)
 
             if i >= burn_in and (i - burn_in) % thinning == 0:
                 theta_sum += theta.to(sum_dtype)
@@ -916,14 +937,7 @@ if _TORCH_AVAILABLE:
 
             if tau_has_free:
                 Z_free = Z_n[:, :, free_idx].sum(dim=1)
-                gammas = torch._standard_gamma(Z_free + alpha)
-                gamma_sum = gammas.sum(dim=1, keepdim=True)
-                theta_free = torch.where(
-                    gamma_sum > 0,
-                    tau.unsqueeze(1) * gammas / gamma_sum.clamp(min=1e-40),
-                    tau.unsqueeze(1) / K_free,
-                )
-                theta[:, free_idx] = theta_free
+                theta[:, free_idx] = _sample_dirichlet_torch(Z_free + alpha, tau.unsqueeze(1))
             else:
                 theta[:, free_idx] = 0.0
             # theta[:, fixed_mask] is set once before the loop and never

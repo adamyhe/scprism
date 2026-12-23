@@ -138,6 +138,24 @@ fi
   --n-jobs "${N_JOBS}" \
   --repeats "${REPEATS}"
 
+if [[ "${RUN_REAL_COHORTS:-0}" -eq 1 ]]; then
+  REAL_EXTRA=()
+  if [[ "${PY_PRESET}" == "quick" ]]; then
+    REAL_EXTRA+=(--quick)
+  fi
+  "${PYTHON_BIN}" -m benchmarks.paper.bench_gtex_cohort \
+    --out-dir "${OUT_DIR}" \
+    --n-jobs "${N_JOBS}" \
+    --repeats "${REPEATS}" \
+    "${REAL_EXTRA[@]}"
+
+  "${PYTHON_BIN}" -m benchmarks.paper.bench_brca_cohort \
+    --out-dir "${OUT_DIR}" \
+    --n-jobs "${N_JOBS}" \
+    --repeats "${REPEATS}" \
+    "${REAL_EXTRA[@]}"
+fi
+
 if command -v Rscript >/dev/null 2>&1; then
   R_EXTRA=()
   if [[ "${PY_PRESET}" == "quick" ]]; then

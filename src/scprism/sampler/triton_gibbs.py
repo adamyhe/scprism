@@ -361,13 +361,13 @@ if _TRITON_AVAILABLE:
         return tl.where(use_inv, k_small, tl.where(use_ptrs, k_large, 0.0))
 
     @triton.jit
-    def _gamma_f64(a, key, offs):
-        """Per-lane Marsaglia-Tsang Gamma(a, 1) in float64 for any ``a > 0``.
+    def _log_gamma_f64(a, key, offs):
+        """Per-lane Marsaglia-Tsang log Gamma(a, 1) in float64 for any ``a > 0``.
 
         Uses a cancellation-free Taylor series for ``0.5*x^2 + d*(1 - v + log(v))``
         when ``|c * x| < 0.05`` so acceptance stays exact up to ``a = 1e9``, and
-        handles ``0 < a < 1`` via ``Gamma(a + 1) * U^(1/a)`` in log-space without
-        the CUDA stall PyTorch's ``_standard_gamma`` exhibits at ``a = 1e-8``.
+        handles ``0 < a < 1`` via ``log Gamma(a + 1) + log(U) / a`` without
+        underflow when all free components have zero reads at small ``alpha``.
         """
         a = a.to(tl.float64)
         small_a = (a > 0.0) & (a < 1.0)
@@ -430,13 +430,15 @@ if _TRITON_AVAILABLE:
                 out = tl.where(acc, d * v, out)
                 active = active & ~acc
 
+        lg = tl.where(a > 0.0, libdevice.log(tl.maximum(out, 1e-300)), -float("inf"))
         if tl.max(small_a.to(tl.int32), axis=0) > 0:
             # Separate Philox key well past the rejection rounds (< _KEY_STRIDE).
             ub, _, _, _ = tl.rand4x(key + 65536, offs, n_rounds=_PHILOX_ROUNDS)
             a_safe = tl.where(small_a, a, 1.0)
-            boost = libdevice.exp(libdevice.log((1.0 - ub).to(tl.float64)) / a_safe)
-            out = tl.where(small_a, out * boost, out)
-        return out
+            lg = tl.where(
+                small_a, lg + libdevice.log((1.0 - ub).to(tl.float64)) / a_safe, lg
+            )
+        return lg
 
     @triton.jit
     def _dirichlet_step_kernel(
@@ -472,8 +474,10 @@ if _TRITON_AVAILABLE:
             is_free = km & (~is_fixed)
             tau = tl.load(tau_ptr + n).to(tl.float64)
             a = tl.where(is_free & (tau > 0.0), z + alpha, 0.0)
-            g = _gamma_f64(a, seed + n * _KEY_STRIDE_C, k)
-            g = tl.where(is_free, g, 0.0)
+            lg = _log_gamma_f64(a, seed + n * _KEY_STRIDE_C, k)
+            lg = tl.where(is_free & (tau > 0.0), lg, -float("inf"))
+            max_lg = tl.max(lg, axis=0)
+            g = tl.where(is_free & (tau > 0.0), libdevice.exp(lg - max_lg), 0.0)
             g_sum = tl.sum(g, axis=0)
             th_free = tl.where(
                 tau > 0.0,
@@ -484,8 +488,10 @@ if _TRITON_AVAILABLE:
             th64 = tl.where(is_free, th_free, th_old)
         else:
             a = tl.where(km, z + alpha, 0.0)
-            g = _gamma_f64(a, seed + n * _KEY_STRIDE_C, k)
-            g = tl.where(km, g, 0.0)
+            lg = _log_gamma_f64(a, seed + n * _KEY_STRIDE_C, k)
+            lg = tl.where(km, lg, -float("inf"))
+            max_lg = tl.max(lg, axis=0)
+            g = tl.where(km, libdevice.exp(lg - max_lg), 0.0)
             g_sum = tl.sum(g, axis=0)
             th64 = tl.where(
                 km, tl.where(g_sum > 0.0, g / tl.maximum(g_sum, 1e-300), 1.0 / K), 0.0

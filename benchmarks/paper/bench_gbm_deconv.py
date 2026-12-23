@@ -262,7 +262,7 @@ def _default_specs(
         n_samples = None
         chain_override = None
         fast_rep = repeats
-        slow_rep = 1
+        slow_rep = repeats
 
     base = {
         "data_dir": str(data_dir),
@@ -379,7 +379,7 @@ def _default_specs(
                     "variant": "exact",
                     "n_jobs": n_jobs,
                     "repeats": slow_rep,
-                    "warmup": False,
+                    "warmup": True,
                 },
                 {
                     **base,

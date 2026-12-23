@@ -337,16 +337,16 @@ def _btrs_retry_scalar(
 
 
 @numba.njit(cache=True, error_model="numpy")
-def _gamma_nb(
+def _log_gamma_nb(
     shape: float,
     s0: np.uint64,
     s1: np.uint64,
     s2: np.uint64,
     s3: np.uint64,
 ) -> tuple[float, np.uint64, np.uint64, np.uint64, np.uint64]:
-    """Marsaglia-Tsang exact Gamma(shape, 1) draw (handles shape < 1 cleanly)."""
+    """Marsaglia-Tsang exact log Gamma(shape, 1) draw (underflow-free for shape < 1)."""
     if shape <= 0.0:
-        return 0.0, s0, s1, s2, s3
+        return -math.inf, s0, s1, s2, s3
     boost = shape < 1.0
     sh = shape + 1.0 if boost else shape
     d = sh - 1.0 / 3.0
@@ -369,12 +369,11 @@ def _gamma_nb(
         u, s0, s1, s2, s3 = _rng_u01_pos(s0, s1, s2, s3)
         x2 = x * x
         if u < 1.0 - 0.0331 * x2 * x2 or math.log(u) < 0.5 * x2 + d * (1.0 - v3 + math.log(v3)):
-            out = d * v3
+            lg = math.log(d * v3)
             if boost:
                 u2, s0, s1, s2, s3 = _rng_u01_pos(s0, s1, s2, s3)
-                # exp(log(u2) / shape) avoids pow edge cases and underflows cleanly to 0
-                out *= _exp_nonpos_f64(math.log(u2) / shape)
-            return out, s0, s1, s2, s3
+                lg += math.log(u2) / shape
+            return lg, s0, s1, s2, s3
 
 
 # ---------------------------------------------------------------------------
@@ -836,41 +835,44 @@ def _gibbs_exact_sample_nb(
 
         # Dirichlet draw via Gamma
         if conditional:
-            if tau > 0.0:
+            if tau > 0.0 and n_free > 0:
+                max_lg = -math.inf
+                for k in range(K):
+                    if not fixed_mask[k]:
+                        lg, s0, s1, s2, s3 = _log_gamma_nb(Z_nk[k] + alpha, s0, s1, s2, s3)
+                        theta[k] = lg
+                        if lg > max_lg:
+                            max_lg = lg
                 g_sum = 0.0
                 for k in range(K):
                     if not fixed_mask[k]:
-                        gk, s0, s1, s2, s3 = _gamma_nb(Z_nk[k] + alpha, s0, s1, s2, s3)
-                        theta[k] = gk
-                        g_sum += gk
-                if g_sum > 0.0:
-                    scale_g = tau / g_sum
-                    for k in range(K):
-                        if not fixed_mask[k]:
-                            theta[k] *= scale_g
-                        else:
-                            theta[k] = theta_fixed_n[k]
-                else:
-                    init_free = tau / float(n_free) if n_free > 0 else 0.0
-                    for k in range(K):
-                        theta[k] = theta_fixed_n[k] if fixed_mask[k] else init_free
+                        ek = _exp_nonpos_f64(theta[k] - max_lg)
+                        theta[k] = ek
+                        g_sum += ek
+                scale_g = tau / g_sum
+                for k in range(K):
+                    if not fixed_mask[k]:
+                        theta[k] *= scale_g
+                    else:
+                        theta[k] = theta_fixed_n[k]
             else:
                 for k in range(K):
                     theta[k] = theta_fixed_n[k] if fixed_mask[k] else 0.0
         else:
+            max_lg = -math.inf
+            for k in range(K):
+                lg, s0, s1, s2, s3 = _log_gamma_nb(Z_nk[k] + alpha, s0, s1, s2, s3)
+                theta[k] = lg
+                if lg > max_lg:
+                    max_lg = lg
             g_sum = 0.0
             for k in range(K):
-                gk, s0, s1, s2, s3 = _gamma_nb(Z_nk[k] + alpha, s0, s1, s2, s3)
-                theta[k] = gk
-                g_sum += gk
-            if g_sum > 0.0:
-                inv_g = 1.0 / g_sum
-                for k in range(K):
-                    theta[k] *= inv_g
-            else:
-                inv_k0 = 1.0 / float(K)
-                for k in range(K):
-                    theta[k] = inv_k0
+                ek = _exp_nonpos_f64(theta[k] - max_lg)
+                theta[k] = ek
+                g_sum += ek
+            inv_g = 1.0 / g_sum
+            for k in range(K):
+                theta[k] *= inv_g
 
         if retain:
             for k in range(K):
@@ -1218,41 +1220,44 @@ def _gibbs_poisson_sample_nb(
                 Z_nk[k] += zk_sum
 
         if conditional:
-            if tau > 0.0:
+            if tau > 0.0 and n_free > 0:
+                max_lg = -math.inf
+                for k in range(K):
+                    if not fixed_mask[k]:
+                        lg, s0, s1, s2, s3 = _log_gamma_nb(Z_nk[k] + alpha, s0, s1, s2, s3)
+                        theta[k] = lg
+                        if lg > max_lg:
+                            max_lg = lg
                 g_sum = 0.0
                 for k in range(K):
                     if not fixed_mask[k]:
-                        gk, s0, s1, s2, s3 = _gamma_nb(Z_nk[k] + alpha, s0, s1, s2, s3)
-                        theta[k] = gk
-                        g_sum += gk
-                if g_sum > 0.0:
-                    scale_g = tau / g_sum
-                    for k in range(K):
-                        if not fixed_mask[k]:
-                            theta[k] *= scale_g
-                        else:
-                            theta[k] = theta_fixed_n[k]
-                else:
-                    init_free = tau / float(n_free) if n_free > 0 else 0.0
-                    for k in range(K):
-                        theta[k] = theta_fixed_n[k] if fixed_mask[k] else init_free
+                        ek = _exp_nonpos_f64(theta[k] - max_lg)
+                        theta[k] = ek
+                        g_sum += ek
+                scale_g = tau / g_sum
+                for k in range(K):
+                    if not fixed_mask[k]:
+                        theta[k] *= scale_g
+                    else:
+                        theta[k] = theta_fixed_n[k]
             else:
                 for k in range(K):
                     theta[k] = theta_fixed_n[k] if fixed_mask[k] else 0.0
         else:
+            max_lg = -math.inf
+            for k in range(K):
+                lg, s0, s1, s2, s3 = _log_gamma_nb(Z_nk[k] + alpha, s0, s1, s2, s3)
+                theta[k] = lg
+                if lg > max_lg:
+                    max_lg = lg
             g_sum = 0.0
             for k in range(K):
-                gk, s0, s1, s2, s3 = _gamma_nb(Z_nk[k] + alpha, s0, s1, s2, s3)
-                theta[k] = gk
-                g_sum += gk
-            if g_sum > 0.0:
-                inv_g = 1.0 / g_sum
-                for k in range(K):
-                    theta[k] *= inv_g
-            else:
-                inv_k0 = 1.0 / float(K)
-                for k in range(K):
-                    theta[k] = inv_k0
+                ek = _exp_nonpos_f64(theta[k] - max_lg)
+                theta[k] = ek
+                g_sum += ek
+            inv_g = 1.0 / g_sum
+            for k in range(K):
+                theta[k] *= inv_g
 
         if retain:
             for k in range(K):
