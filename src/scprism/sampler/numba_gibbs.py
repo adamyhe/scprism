@@ -424,8 +424,9 @@ def _gibbs_exact_sample_nb(
         sm_st, st3[b] = _splitmix64(sm_st)
 
     theta = np.empty(K, dtype=np.float64)
-    theta_sum = np.zeros(K, dtype=np.float64)
-    theta2_sum = np.zeros(K, dtype=np.float64)
+    theta_mean = np.zeros(K, dtype=np.float64)
+    theta_m2 = np.zeros(K, dtype=np.float64)
+    n_ret_seen = 0
     Z_nk = np.empty(K, dtype=np.float64)
     order = np.arange(K, dtype=np.int32)
 
@@ -875,10 +876,14 @@ def _gibbs_exact_sample_nb(
                 theta[k] *= inv_g
 
         if retain:
+            n_ret_seen += 1
+            inv_nr = 1.0 / float(n_ret_seen)
             for k in range(K):
                 tk = theta[k]
-                theta_sum[k] += tk
-                theta2_sum[k] += tk * tk
+                delta = tk - theta_mean[k]
+                nm = theta_mean[k] + delta * inv_nr
+                theta_mean[k] = nm
+                theta_m2[k] += delta * (tk - nm)
             if track_elbo:
                 if conditional:
                     z_logtheta = 0.0
@@ -899,12 +904,12 @@ def _gibbs_exact_sample_nb(
                     elbo_acc += lfact_znk - elbo_lfact
 
     for k in range(K):
-        tm = theta_sum[k] * inv_ret
+        tm = theta_mean[k]
         theta_out_n[k] = tm
         if conditional and fixed_mask[k]:
             theta_cv_out_n[k] = 0.0
         else:
-            var = theta2_sum[k] * inv_ret - tm * tm
+            var = theta_m2[k] * inv_ret
             theta_cv_out_n[k] = math.sqrt(var) / tm if (var > 0.0 and tm > 0.0) else 0.0
     return elbo_acc * inv_ret if compute_elbo else 0.0
 
@@ -951,8 +956,9 @@ def _gibbs_poisson_sample_nb(
         sm_st, st3[b] = _splitmix64(sm_st)
 
     theta = np.empty(K, dtype=np.float64)
-    theta_sum = np.zeros(K, dtype=np.float64)
-    theta2_sum = np.zeros(K, dtype=np.float64)
+    theta_mean = np.zeros(K, dtype=np.float64)
+    theta_m2 = np.zeros(K, dtype=np.float64)
+    n_ret_seen = 0
     Z_nk = np.empty(K, dtype=np.float64)
 
     tau = 1.0
@@ -1260,18 +1266,22 @@ def _gibbs_poisson_sample_nb(
                 theta[k] *= inv_g
 
         if retain:
+            n_ret_seen += 1
+            inv_nr = 1.0 / float(n_ret_seen)
             for k in range(K):
                 tk = theta[k]
-                theta_sum[k] += tk
-                theta2_sum[k] += tk * tk
+                delta = tk - theta_mean[k]
+                nm = theta_mean[k] + delta * inv_nr
+                theta_mean[k] = nm
+                theta_m2[k] += delta * (tk - nm)
 
     for k in range(K):
-        tm = theta_sum[k] * inv_ret
+        tm = theta_mean[k]
         theta_out_n[k] = tm
         if conditional and fixed_mask[k]:
             theta_cv_out_n[k] = 0.0
         else:
-            var = theta2_sum[k] * inv_ret - tm * tm
+            var = theta_m2[k] * inv_ret
             theta_cv_out_n[k] = math.sqrt(var) / tm if (var > 0.0 and tm > 0.0) else 0.0
 
 

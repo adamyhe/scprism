@@ -173,7 +173,26 @@ def _map_eval_with_softmax_nb(
         w_out[i] = v
         s += v
 
-    lse = stab + math.log(s)
+    if s > 1e-300:
+        lse = stab + math.log(s)
+    else:
+        # Fallback when gamma_t peaks on zero-phi entries (e.g. pseudo_min == 0):
+        # shift by max_{phi_t > 0}(gamma_t + log(phi_t)) so softmax stays exact.
+        stab_pos = -math.inf
+        for i in range(G):
+            if phi_t[i] > 0.0:
+                v_log = gamma_t[i] + math.log(phi_t[i])
+                if v_log > stab_pos:
+                    stab_pos = v_log
+        s = 0.0
+        for i in range(G):
+            if phi_t[i] > 0.0:
+                v = _exp_nonpos_f64(gamma_t[i] + math.log(phi_t[i]) - stab_pos)
+            else:
+                v = 0.0
+            w_out[i] = v
+            s += v
+        lse = stab_pos + math.log(s)
     log_likelihood = z_dot_phi_log + z_dot_gamma - Z_sum_clean * lse
     log_prior = prior_num * g_sq
     return -(log_likelihood + log_prior), s
@@ -251,7 +270,8 @@ def _rcgminu_map_nb(
         else:
             Z_clean[i] = z
             Z_sum_clean += z
-            z_dot_phi_log += z * phi_t_log[i]
+            if z > 0.0 and phi_t[i] > 0.0:
+                z_dot_phi_log += z * phi_t_log[i]
 
     bvec = np.zeros(n)
     par_saved = np.zeros(n)
@@ -506,7 +526,11 @@ def optimize_psi(
     if int(ctrl["trace"]) == 0:
         n_jobs = int(normalized_options["n_jobs"])
         phi_c = np.ascontiguousarray(phi, dtype=np.float64)
-        phi_log_c = np.ascontiguousarray(np.log(phi), dtype=np.float64)
+        with np.errstate(divide="ignore"):
+            phi_log_c = np.ascontiguousarray(
+                np.where(phi_c > 0.0, np.log(np.where(phi_c > 0.0, phi_c, 1.0)), -np.inf),
+                dtype=np.float64,
+            )
         Z_gt_c = np.ascontiguousarray(Z_gt, dtype=np.float64)
         Z_t_c = np.ascontiguousarray(Z_t, dtype=np.float64)
         if n_jobs > 1 and not _parallel_is_safe():

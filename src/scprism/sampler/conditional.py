@@ -141,8 +141,9 @@ def sample_joint_conditional_gibbs(
     else:
         theta_i[free_idx] = tau / len(free_idx)
     Z_sum = np.zeros((G, K), dtype=np.float64)
-    theta_sum = np.zeros(K, dtype=np.float64)
-    theta2_sum = np.zeros(K, dtype=np.float64)
+    theta_mean = np.zeros(K, dtype=np.float64)
+    theta_m2 = np.zeros(K, dtype=np.float64)
+    n_ret_seen = 0
     elbo = 0.0
     alpha = float(options["alpha"])
 
@@ -173,11 +174,13 @@ def sample_joint_conditional_gibbs(
         theta_i[fixed_mask] = theta_fixed[fixed_mask]
 
         if i in gibbs_idx:
-            # Retained states are averaged to match the posterior-mean contract
-            # used by downstream reference updates.
+            # Retained states are averaged via Welford online moments (exact variance
+            # without catastrophic cancellation at ultra-small CV).
             Z_sum += Z_n
-            theta_sum += theta_i
-            theta2_sum += theta_i**2
+            n_ret_seen += 1
+            delta = theta_i - theta_mean
+            theta_mean += delta / n_ret_seen
+            theta_m2 += delta * (theta_i - theta_mean)
             if compute_elbo and allocation_sampler == "exact":
                 Z_nk = Z_n.sum(axis=0)
                 pos = theta_i > 0.0
@@ -188,9 +191,9 @@ def sample_joint_conditional_gibbs(
                     + float(((alpha - 1.0) * lth).sum())
                 )
 
-    theta_mean = theta_sum / n_retained
-    with np.errstate(invalid="ignore", divide="ignore"):
-        theta_cv = np.sqrt(theta2_sum / n_retained - theta_mean**2) / theta_mean
+    var = np.maximum(theta_m2 / n_retained, 0.0)
+    pos_m = (theta_mean > 0.0) & (var > 0.0)
+    theta_cv = np.where(pos_m, np.sqrt(var) / np.where(pos_m, theta_mean, 1.0), 0.0)
     theta_cv[fixed_mask] = 0.0
 
     elbo_out = (elbo / n_retained) if (compute_elbo and allocation_sampler == "exact") else 0.0
