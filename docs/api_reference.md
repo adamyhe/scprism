@@ -92,22 +92,19 @@ estimation** when `method="instaprism"` (requires `update_gibbs=True`):
   updating to solve for the updated reference (`psi`), avoiding the expensive
   `K_state`-component initial Markov chain.
 - Stage 3 first solves the fixed-point MAP estimate on `psi` (to tight
-  tolerance `tol=1e-6`, up to `max_iter=1000`), then initializes a single
-  BayesPrism Gibbs pass directly at that MAP estimate on the matching compute
+  tolerance `tol=1e-6`, default cap `max_iter=1000`), then initializes a single
+  BayesPrism Gibbs pass from that finite fixed-point fit on the matching compute
   backend (`torch_cuda` -> `TorchGibbsBackend` with Triton kernels, `numpy` ->
   fused Numba CPU Gibbs, `torch_mps` -> Numba CPU Gibbs) to emit both final
   cell-type fractions (`posterior_theta_f.theta`) and posterior coefficients of
   variation (`posterior_theta_f.theta_cv`).
-- Because the fixed-point solution is the MAP estimate of the log-concave
-  unimodal posterior under a uniform Dirichlet prior (`alpha=1`), warm-starting
-  eliminates the long uniform-start burn-in and defaults to
-  `burn_in=50, chain_length=550, thinning=1` (500 consecutive post-burn-in
-  draws, ~1.8× fewer iterations than standard 1,000-iteration uniform-start
-  Gibbs while matching its CV accuracy). Pass `cv_inference_options` to
-  override any key; for example,
-  `cv_inference_options={"chain_length": 1000}` (keeping `burn_in=50,
-  thinning=1`) gives ~27% lower CV relative error than standard
-  1,000-iteration uniform-start BayesPrism at the same runtime.
+- The fixed-point fit targets a uniform-prior (`alpha=1`) mode for the offset
+  profiles, while the default Gibbs sampler runs on unshifted profiles with
+  `alpha=1e-8` (when `pseudo_min=0`, Gibbs paths raise `alpha` to at least `1`
+  for numerical stability). Hybrid mode defaults to `burn_in=50,
+  chain_length=550, thinning=1` (500 consecutive post-burn-in draws, assessed
+  empirically on TCGA-GBM). Pass `cv_inference_options` to override any key
+  (e.g., `cv_inference_options={"chain_length": 1000}`).
 - When `method="bayesprism"`, Stage 3 already runs Gibbs and emits `theta_cv`,
   so `compute_cv=True` is a no-op unless `cv_inference_options` is supplied to
   override the Stage 3 Gibbs settings (without MAP warm-starting).
@@ -505,16 +502,16 @@ for the equations and accuracy/speed benchmarks.
 **Hybrid uncertainty (`compute_cv=True`):** In conditional EM, `omega_cv` is
 the conditional posterior coefficient of variation of program weights given the
 converged program profiles `eta` and fixed non-malignant fractions `theta_env`.
-Setting `compute_cv=True` with `method="fixed_point"` solves the exact
-conditional fixed-point MAP on the final converged `eta` (`tol=1e-6`, up to
-`max_iter=1000`, leaving the returned `omega` untouched), then runs a single
-MAP-warm-started post-convergence conditional Gibbs pass on the matching
-compute backend (or Numba CPU Gibbs if `backend="torch_mps"`). Because
-warm-starting at the unimodal posterior mode eliminates uniform-start burn-in,
-`cv_inference_options` defaults to `burn_in=50, chain_length=550, thinning=1`
-(recovering `omega_cv` ~23× faster than 20-cycle GPU Gibbs MCEM at matching CV
-accuracy); pass `cv_inference_options={"chain_length": 1000}` for ~28% tighter
-CV estimates at the same runtime as a standard 1,000-iteration Gibbs pass.
+Setting `compute_cv=True` with `method="fixed_point"` runs a finite conditional
+fixed-point fit to offset profiles on the final `eta` (`tol=1e-6`, default cap
+`max_iter=1000`, leaving returned `omega` from `eta^(T-1)` untouched for R
+BayesPrism parity), then runs a single warm-started conditional Gibbs pass on
+unshifted `eta` (default `alpha=1e-8`, `burn_in=50, chain_length=550,
+thinning=1`, assessed on TCGA-GBM; pass
+`cv_inference_options={"chain_length": 1000}` for tighter CV estimates). Note
+that because `omega` is evaluated at `eta^(T-1)` and `omega_cv` at `eta^T`,
+multiplying `omega * omega_cv` is an approximation to the `eta^T` conditional
+posterior SD.
 
 Important result semantics:
 

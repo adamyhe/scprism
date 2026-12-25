@@ -70,19 +70,34 @@ def _sample_dirichlet_scaled(
     scale: float,
 ) -> np.ndarray:
     """Sample ``scale * Dirichlet(shapes)`` without small-shape Gamma underflow."""
+    theta, _ = _sample_dirichlet_scaled_with_log(rng, shapes, scale, need_log=False)
+    return theta
+
+
+def _sample_dirichlet_scaled_with_log(
+    rng: np.random.Generator,
+    shapes: np.ndarray,
+    scale: float,
+    *,
+    need_log: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample ``scale * Dirichlet(shapes)`` and (when ``need_log``) exact ``log(theta)``."""
     shapes_arr = np.asarray(shapes, dtype=np.float64)
     if shapes_arr.size == 0 or scale <= 0.0:
-        return np.zeros_like(shapes_arr, dtype=np.float64)
+        zeros = np.zeros_like(shapes_arr, dtype=np.float64)
+        return zeros, np.full_like(shapes_arr, -np.inf, dtype=np.float64)
     pos = shapes_arr > 0.0
     if not np.any(pos):
-        return np.zeros_like(shapes_arr, dtype=np.float64)
-    if np.any(shapes_arr >= 1.0):
+        zeros = np.zeros_like(shapes_arr, dtype=np.float64)
+        return zeros, np.full_like(shapes_arr, -np.inf, dtype=np.float64)
+    if (not need_log) and np.any(shapes_arr >= 1.0):
         gammas = np.where(pos, rng.gamma(shape=np.where(pos, shapes_arr, 1.0)), 0.0)
         gamma_sum = float(gammas.sum())
         if gamma_sum > 0.0:
-            return scale * (gammas / gamma_sum)
+            return scale * (gammas / gamma_sum), np.empty(0, dtype=np.float64)
     # Exact log-space Marsaglia-Tsang boost: log G_a = log G_{a+1} + log(U) / a.
-    # Avoids float64 underflow when all shapes < 1 (e.g. zero free reads at alpha=1e-8).
+    # Avoids float64 underflow when shapes < 1 (e.g. zero free reads at alpha=1e-8)
+    # and preserves finite log(theta) even when exp(log(theta)) underflows to 0.0.
     small = pos & (shapes_arr < 1.0)
     base_shape = np.where(small, shapes_arr + 1.0, np.where(pos, shapes_arr, 1.0))
     base = rng.gamma(shape=base_shape)
@@ -95,7 +110,13 @@ def _sample_dirichlet_scaled(
     )
     max_lg = float(np.max(log_g))
     e = np.where(pos, np.exp(log_g - max_lg), 0.0)
-    return scale * (e / float(e.sum()))
+    e_sum = float(e.sum())
+    theta = scale * (e / e_sum)
+    if need_log:
+        log_norm = max_lg + float(np.log(e_sum))
+        log_theta = np.where(pos, float(np.log(scale)) + log_g - log_norm, -np.inf)
+        return theta, log_theta
+    return theta, np.empty(0, dtype=np.float64)
 
 
 def sample_joint_conditional_gibbs(
@@ -165,12 +186,18 @@ def sample_joint_conditional_gibbs(
             probs = np.divide(prob_mat, denom, out=np.zeros_like(prob_mat), where=denom > 0.0)
             Z_n = rng.poisson(probs.T * X_n[:, np.newaxis]).astype(np.float64)
 
+        track_elbo_step = (i in gibbs_idx) and compute_elbo and (allocation_sampler == "exact")
         if tau > 0:
-            theta_i[free_idx] = _sample_dirichlet_scaled(
-                rng, Z_n[:, free_idx].sum(axis=0) + float(options["alpha"]), tau
+            th_free, log_th_free = _sample_dirichlet_scaled_with_log(
+                rng,
+                Z_n[:, free_idx].sum(axis=0) + float(options["alpha"]),
+                tau,
+                need_log=track_elbo_step,
             )
+            theta_i[free_idx] = th_free
         else:
             theta_i[free_idx] = 0.0
+            log_th_free = np.empty(0, dtype=np.float64)
         theta_i[fixed_mask] = theta_fixed[fixed_mask]
 
         if i in gibbs_idx:
@@ -181,20 +208,25 @@ def sample_joint_conditional_gibbs(
             delta = theta_i - theta_mean
             theta_mean += delta / n_ret_seen
             theta_m2 += delta * (theta_i - theta_mean)
-            if compute_elbo and allocation_sampler == "exact":
+            if track_elbo_step:
                 Z_nk = Z_n.sum(axis=0)
-                pos = theta_i > 0.0
-                lth = np.log(theta_i[pos])
-                elbo += (
-                    -float(gammaln(Z_n + 1.0).sum())
-                    + float((Z_nk[pos] * lth).sum())
-                    + float(((alpha - 1.0) * lth).sum())
-                )
+                elbo_terms = -float(gammaln(Z_n + 1.0).sum())
+                if tau > 0.0:
+                    elbo_terms += float(((Z_nk[free_idx] + (alpha - 1.0)) * log_th_free).sum())
+                fixed_pos = fixed_mask & (theta_i > 0.0)
+                if np.any(fixed_pos):
+                    elbo_terms += float(
+                        ((Z_nk[fixed_pos] + (alpha - 1.0)) * np.log(theta_i[fixed_pos])).sum()
+                    )
+                elbo += elbo_terms
 
     var = np.maximum(theta_m2 / n_retained, 0.0)
-    pos_m = (theta_mean > 0.0) & (var > 0.0)
-    theta_cv = np.where(pos_m, np.sqrt(var) / np.where(pos_m, theta_mean, 1.0), 0.0)
+    theta_cv = np.full(K, np.nan, dtype=np.float64)
+    pos_m = theta_mean > 0.0
+    theta_cv[pos_m] = np.sqrt(var[pos_m]) / theta_mean[pos_m]
     theta_cv[fixed_mask] = 0.0
+    if tau <= 0.0:
+        theta_cv[free_idx] = 0.0
 
     elbo_out = (elbo / n_retained) if (compute_elbo and allocation_sampler == "exact") else 0.0
     return SamplerResult(

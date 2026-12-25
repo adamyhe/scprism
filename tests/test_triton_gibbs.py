@@ -538,8 +538,11 @@ class TestKernelDirichletStep:
         torch.cuda.synchronize()
 
         assert torch.equal(Z_nk, torch.zeros_like(Z_nk))
-        assert torch.equal(th_sum, theta.to(torch.float64))
-        assert torch.equal(th2_sum, theta.to(torch.float64) ** 2)
+        # Welford online moments: after 1 retained draw (inv_ret_count=1.0),
+        # th_sum holds the fp64 mean (matching fp32 theta within fp32 rounding)
+        # and th2_sum (M2) is identically zero.
+        torch.testing.assert_close(th_sum, theta.to(torch.float64), rtol=1e-6, atol=1e-7)
+        assert torch.equal(th2_sum, torch.zeros_like(th2_sum))
         expected_ord = torch.argsort(theta, dim=1, descending=True, stable=True).to(torch.int32)
         assert torch.equal(order, expected_ord)
 

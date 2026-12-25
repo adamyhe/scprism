@@ -231,14 +231,15 @@ def learn_embedding(
     ``"bayesprism"``) for BayesPrism-equivalent Monte Carlo EM conditional Gibbs
     sampling (which always populates ``omega_cv``).
 
-    In hybrid ``method="fixed_point", compute_cv=True`` mode, the conditional
-    fixed-point MAP on the final converged ``eta`` warm-starts the Gibbs chain
-    at the unimodal log-concave posterior mode, so ``cv_inference_options``
-    defaults to ``burn_in=50, chain_length=550, thinning=1`` (500 consecutive
-    post-burn-in draws, ~1.8x faster than a 1,000-iteration uniform-start chain
-    at matching CV accuracy). Pass ``cv_inference_options={"chain_length": 1000}``
-    (keeping ``burn_in=50, thinning=1``) for ~26% tighter CV estimates than
-    standard 1,000-iteration uniform-start Gibbs at the same runtime.
+    In hybrid ``method="fixed_point", compute_cv=True`` mode, a finite
+    conditional fixed-point fit to offset profiles on the final ``eta``
+    (targeting a uniform-prior mode) initializes a conditional Gibbs pass on
+    unshifted ``eta`` (default ``alpha=1e-8``, raised to ``>= 1`` when
+    ``pseudo_min == 0``; ``burn_in=50, chain_length=550, thinning=1``,
+    empirically assessed on TCGA-GBM). Returned ``omega`` comes from the final
+    E-step at ``eta^(T-1)`` (matching R BayesPrism), whereas ``omega_cv`` is
+    estimated conditionally at ``eta^T``. Pass
+    ``cv_inference_options={"chain_length": 1000}`` for tighter CV estimates.
 
     ``omega`` in the returned result contains absolute malignant-program
     fractions; each row sums to the inferred tumor mass, not to one.

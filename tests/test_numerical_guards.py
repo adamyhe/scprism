@@ -192,11 +192,13 @@ def test_mle_lse_and_grad_fallback_triggers_on_zero_phi_peak():
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton CUDA unavailable")
 @pytest.mark.parametrize("allocation_sampler", ["exact", "poisson"])
 def test_triton_gibbs_sub_1e30_weights_no_overflow_or_bias(allocation_sampler: str):
-    """Trigger total / p_rem in (1e-36, 1e-31) where the old 1e-30 floor corrupted pk/lam."""
-    # Construct phi with ultra-tiny scale 1e-33 so total = sum(phi * theta) ~ 1e-33 < 1e-30
-    # while X = 2000 is large enough that X / total would overflow float32 (> 3.4e38) if naive!
-    X = np.array([[2000.0, 2000.0], [1000.0, 3000.0]], dtype=np.float64)
-    phi = np.array([[1e-33, 1e-33], [1e-33, 1e-33]], dtype=np.float64)
+    """Trigger total / p_rem ~ 1e-36 where naive X / total = 2e39 overflows float32."""
+    # Construct phi with scale 1e-36 and distinct rows so the posterior concentrates
+    # sharply at [0.5, 0.5] (avoiding identical-row random-walk drift) while
+    # X / total ~ 2e39 > FLT_MAX (3.4e38) exercises the overflow-safe Poisson path
+    # and the FLT_MIN floor in exact binomial sampling.
+    X = np.array([[2000.0, 2000.0], [2000.0, 2000.0]], dtype=np.float64)
+    phi = np.array([[0.8e-36, 0.2e-36], [0.2e-36, 0.8e-36]], dtype=np.float64)
     be = TorchGibbsBackend(device="cuda", use_triton=True, use_cuda_ext=False)
     opts = dict(
         chain_length=120,
@@ -212,7 +214,7 @@ def test_triton_gibbs_sub_1e30_weights_no_overflow_or_bias(allocation_sampler: s
     assert np.all(np.isfinite(theta_cv))
     # Symmetric profiles should split mass ~50/50 (old 1e-30 clamp forced pk ~ 1e-3 -> all on k=1!)
     np.testing.assert_allclose(theta.sum(axis=1), 1.0, atol=1e-5)
-    assert np.all(np.abs(theta[:, 0] - 0.5) < 0.08), f"Biased split under 1e-33 phi: {theta}"
+    assert np.all(np.abs(theta[:, 0] - 0.5) < 0.08), f"Biased split under 1e-36 phi: {theta}"
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +240,105 @@ def test_torch_welford_cv_no_small_mean_clamp_bias():
         m2 = m2 + delta * (x - mean)
     cv = _cv_from_welford(mean, m2, 2)
     np.testing.assert_allclose(cv[0, 0].item(), 1.0, rtol=1e-12, atol=1e-12)
-    assert cv[0, 1].item() == 0.0  # zero variance stays 0.0 cleanly
+    assert cv[0, 1].item() == 0.0  # positive mean with zero variance stays 0.0 cleanly
+
+    # Zero-mean free component (0/0) must return NaN (undefined CV), matching R BayesPrism.
+    cv_zero = _cv_from_welford(
+        torch.tensor([[0.0, 1.0]], dtype=torch.float64),
+        torch.tensor([[0.0, 0.0]], dtype=torch.float64),
+        2,
+    )
+    assert math.isnan(cv_zero[0, 0].item())
+    assert cv_zero[0, 1].item() == 0.0
+
+
+def test_zero_mean_free_cv_is_nan_and_fixed_cv_is_zero_across_backends():
+    """Zero-mean free components (tau > 0) emit NaN CV; fixed and tau==0 components emit 0.0."""
+    # Two-read symmetric problem at alpha=1e-8 pins one free component at 0 and the other at 1,
+    # while row 1 has tau=0 (all mass fixed) so free components are deterministically 0.0.
+    X = np.array([[1.0, 1.0], [10.0, 10.0]], dtype=np.float64)
+    phi = np.array([[0.75, 0.25], [0.25, 0.75], [0.5, 0.5]], dtype=np.float64)
+    theta_fixed = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    fixed_mask = np.array([False, False, True], dtype=bool)
+    opts = dict(
+        chain_length=150,
+        burn_in=50,
+        thinning=1,
+        alpha=1e-8,
+        seed=123,
+        allocation_sampler="exact",
+    )
+    backends = [
+        ("numpy_numba", NumpyGibbsBackend(use_numba=True)),
+        ("numpy_py", NumpyGibbsBackend(use_numba=False)),
+    ]
+    if _HAS_TORCH:
+        backends.append(("torch_cpu", TorchGibbsBackend(device="cpu")))
+    if _HAS_TRITON:
+        backends.append(
+            ("triton_cuda", TorchGibbsBackend(device="cuda", use_triton=True, use_cuda_ext=False))
+        )
+    if _HAS_CUDA_EXT:
+        backends.append(("cuda_ext", TorchGibbsBackend(device="cuda", use_cuda_ext=True)))
+
+    for name, be in backends:
+        _, th, cv, _ = be.run_all_joint_conditional(X, phi, opts, theta_fixed, fixed_mask)
+        # Fixed component (k=2) always has CV == 0.0
+        assert cv[0, 2] == 0.0 and cv[1, 2] == 0.0, f"Fixed CV != 0 on {name}: {cv}"
+        # Zero-tau sample (row 1): free weights are deterministically 0 -> CV == 0.0
+        assert cv[1, 0] == 0.0 and cv[1, 1] == 0.0, f"Zero-tau CV != 0 on {name}: {cv}"
+        # Positive-tau sample (row 0): any free component with mean == 0 must report NaN CV
+        for k in (0, 1):
+            if th[0, k] == 0.0:
+                assert math.isnan(float(cv[0, k])), f"Expected NaN CV at zero mean on {name}: {cv}"
+
+
+def test_conditional_elbo_tiny_alpha_log_space_across_backends():
+    """Conditional compute_elbo=True stays accurate at alpha=1e-8 even when exp(log_theta)==0."""
+    from scipy.special import digamma
+
+    # One read, two free components with B = [[.75, .25], [.25, .75]], fixed row 2 at weight 0.
+    # Assigned weight U ~ Beta(1+a, a); expected ELBO contribution:
+    #   a*(digamma(1+a) - digamma(1+2a)) + (a-1)*(digamma(a) - digamma(1+2a)) ~ 1e8 at a=1e-8.
+    X = np.array([[1.0, 0.0]], dtype=np.float64)
+    phi = np.array([[0.75, 0.25], [0.25, 0.75], [0.5, 0.5]], dtype=np.float64)
+    theta_fixed = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+    fixed_mask = np.array([False, False, True], dtype=bool)
+    a = 1e-8
+    expected_elbo = float(
+        a * (digamma(1.0 + a) - digamma(1.0 + 2.0 * a))
+        + (a - 1.0) * (digamma(a) - digamma(1.0 + 2.0 * a))
+    )
+    opts = dict(
+        chain_length=2050,
+        burn_in=50,
+        thinning=1,
+        alpha=a,
+        seed=123,
+        allocation_sampler="exact",
+    )
+    backends = [
+        ("numpy_numba", NumpyGibbsBackend(use_numba=True)),
+        ("numpy_py", NumpyGibbsBackend(use_numba=False)),
+    ]
+    if _HAS_TORCH:
+        backends.append(("torch_cpu", TorchGibbsBackend(device="cpu")))
+    if _HAS_TRITON:
+        backends.append(
+            ("triton_cuda", TorchGibbsBackend(device="cuda", use_triton=True, use_cuda_ext=False))
+        )
+    if _HAS_CUDA_EXT:
+        backends.append(("cuda_ext", TorchGibbsBackend(device="cuda", use_cuda_ext=True)))
+
+    for name, be in backends:
+        _, _, _, elbo = be.run_all_joint_conditional(
+            X, phi, opts, theta_fixed, fixed_mask, compute_elbo=True
+        )
+        assert math.isfinite(elbo), f"Non-finite ELBO on {name}: {elbo}"
+        # Old exp->log path returned 0.0; exact log-space path matches E[...] ~ 1e8 within MC error.
+        assert abs(elbo - expected_elbo) / expected_elbo < 0.15, (
+            f"ELBO mismatch on {name}: got {elbo:.3e}, expected {expected_elbo:.3e}"
+        )
 
 
 def test_welford_variance_precision_at_high_depth_across_backends():

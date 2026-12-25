@@ -184,7 +184,8 @@ class TestCudaExtGibbsHardware:
         )
         th_tum, cv_tum = be.run_all_theta_only_tumor(X_tum, psi_mal, psi_env, opts)
         np.testing.assert_allclose(th_tum, th_tum_true, atol=0.05)
-        assert np.all(np.isfinite(cv_tum))
+        assert np.all(np.isfinite(cv_tum[th_tum > 0.0]))
+        assert np.all(np.isnan(cv_tum[th_tum == 0.0]))
 
         # Conditional + conditional_stats (including zero-free-mass row)
         fm = np.array([False, False, False, True, True, True], dtype=bool)

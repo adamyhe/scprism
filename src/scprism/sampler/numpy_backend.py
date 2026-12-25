@@ -125,8 +125,9 @@ def _sample_joint_inner(
                 elbo += gammaln(Z_nk + 1).sum() - gammaln(Z_n + 1).sum()
 
     var = np.maximum(theta_m2 / n_retained, 0.0)
-    pos_m = (theta_mean > 0.0) & (var > 0.0)
-    theta_cv = np.where(pos_m, np.sqrt(var) / np.where(pos_m, theta_mean, 1.0), 0.0)
+    theta_cv = np.full(K, np.nan, dtype=np.float64)
+    pos_m = theta_mean > 0.0
+    theta_cv[pos_m] = np.sqrt(var[pos_m]) / theta_mean[pos_m]
 
     return SamplerResult(
         Z=Z_sum / n_retained,
@@ -190,8 +191,9 @@ def _sample_theta_inner(
             theta_m2 += delta * (theta_i - theta_mean)
 
     var = np.maximum(theta_m2 / n_retained, 0.0)
-    pos_m = (theta_mean > 0.0) & (var > 0.0)
-    theta_cv = np.where(pos_m, np.sqrt(var) / np.where(pos_m, theta_mean, 1.0), 0.0)
+    theta_cv = np.full(K, np.nan, dtype=np.float64)
+    pos_m = theta_mean > 0.0
+    theta_cv[pos_m] = np.sqrt(var[pos_m]) / theta_mean[pos_m]
 
     return SamplerResult(
         Z=np.zeros((G, K)),
