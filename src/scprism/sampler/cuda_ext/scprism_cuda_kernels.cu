@@ -702,6 +702,7 @@ __global__ void gibbs_shared_kernel(
         __syncthreads();
 
         if (tid == 0) {
+            double cond_elbo_log = 0.0;
             if (conditional) {
                 const T* tf = theta_fixed_nk + static_cast<size_t>(n) * k_cnt;
                 if (s_tau > 0.0 && s_n_free > 0) {
@@ -718,18 +719,35 @@ __global__ void gibbs_shared_kernel(
                     double g_sum = 0.0;
                     for (int k = 0; k < k_cnt; ++k) {
                         if (!fixed_mask[k]) {
-                            double ek = exp(s_theta[k] - max_lg);
-                            s_theta[k] = ek;
-                            g_sum += ek;
+                            g_sum += exp(s_theta[k] - max_lg);
+                        }
+                    }
+                    if (retain && do_elbo) {
+                        double log_norm = max_lg + log(g_sum);
+                        double log_tau = log(s_tau);
+                        for (int k = 0; k < k_cnt; ++k) {
+                            if (!fixed_mask[k]) {
+                                double ltk = log_tau + s_theta[k] - log_norm;
+                                cond_elbo_log += (s_znk[k] + (alpha - 1.0)) * ltk;
+                            } else {
+                                double tfk = static_cast<double>(tf[k]);
+                                if (tfk > 0.0) {
+                                    cond_elbo_log += (s_znk[k] + (alpha - 1.0)) * log(tfk);
+                                }
+                            }
                         }
                     }
                     double sc = s_tau / g_sum;
                     for (int k = 0; k < k_cnt; ++k) {
-                        if (!fixed_mask[k]) s_theta[k] *= sc;
+                        if (!fixed_mask[k]) s_theta[k] = exp(s_theta[k] - max_lg) * sc;
                     }
                 } else {
                     for (int k = 0; k < k_cnt; ++k) {
-                        s_theta[k] = fixed_mask[k] ? static_cast<double>(tf[k]) : 0.0;
+                        double tfk = fixed_mask[k] ? static_cast<double>(tf[k]) : 0.0;
+                        s_theta[k] = tfk;
+                        if (retain && do_elbo && fixed_mask[k] && tfk > 0.0) {
+                            cond_elbo_log += (s_znk[k] + (alpha - 1.0)) * log(tfk);
+                        }
                     }
                 }
             } else {
@@ -761,17 +779,7 @@ __global__ void gibbs_shared_kernel(
                 }
                 if (do_elbo) {
                     if (conditional) {
-                        double z_logth = 0.0;
-                        double dir_a = 0.0;
-                        for (int k = 0; k < k_cnt; ++k) {
-                            double tk = s_theta[k];
-                            if (tk > 0.0) {
-                                double ltk = log(tk);
-                                z_logth += s_znk[k] * ltk;
-                                dir_a += (alpha - 1.0) * ltk;
-                            }
-                        }
-                        s_elbo_acc += -s_lfact + z_logth + dir_a;
+                        s_elbo_acc += -s_lfact + cond_elbo_log;
                     } else {
                         double lfact_znk = 0.0;
                         for (int k = 0; k < k_cnt; ++k) {
@@ -790,11 +798,13 @@ __global__ void gibbs_shared_kernel(
     for (int k = tid; k < k_cnt; k += blockDim.x) {
         double tm = s_sum[k];
         out_th[k] = tm;
-        if (conditional && fixed_mask[k]) {
+        if (conditional && (fixed_mask[k] || s_tau <= 0.0)) {
             out_cv[k] = 0.0;
-        } else {
+        } else if (tm > 0.0) {
             double var = s_sum2[k] * inv_ret;
-            out_cv[k] = (var > 0.0 && tm > 0.0) ? (sqrt(var) / tm) : 0.0;
+            out_cv[k] = (var > 0.0) ? (sqrt(var) / tm) : 0.0;
+        } else {
+            out_cv[k] = NAN;
         }
     }
     if (tid == 0 && do_elbo && out_elbo != nullptr) {
@@ -974,8 +984,12 @@ __global__ void gibbs_tumor_theta_kernel(
     for (int k = tid; k < k_cnt; k += blockDim.x) {
         double tm = s_sum[k];
         out_th[k] = tm;
-        double var = s_sum2[k] * inv_ret;
-        out_cv[k] = (var > 0.0 && tm > 0.0) ? (sqrt(var) / tm) : 0.0;
+        if (tm > 0.0) {
+            double var = s_sum2[k] * inv_ret;
+            out_cv[k] = (var > 0.0) ? (sqrt(var) / tm) : 0.0;
+        } else {
+            out_cv[k] = NAN;
+        }
     }
 }
 

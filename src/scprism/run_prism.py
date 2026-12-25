@@ -836,17 +836,17 @@ def run_prism(
     compute_cv:
         When ``True`` with ``method="instaprism"`` (requires
         ``update_gibbs=True``), run Stages 1--2 with deterministic InstaPrism
-        and Stage 3 with a single MAP-warm-started BayesPrism Gibbs pass on the
+        and Stage 3 with a single warm-started BayesPrism Gibbs pass on the
         matching compute backend to emit posterior ``theta_cv`` in
-        ``posterior_theta_f``. Because the fixed-point solution on the updated
-        reference is the MAP estimate of the log-concave unimodal posterior
-        (uniform Dirichlet prior ``alpha=1``), warm-starting the Gibbs chain at
-        that MAP eliminates the long uniform-start burn-in and defaults to
-        ``burn_in=50, chain_length=550, thinning=1`` (500 consecutive
-        post-burn-in draws, ~1.8x faster than a 1,000-iteration uniform-start
-        chain at matching CV accuracy). Under ``method="bayesprism"``, Stage 3
-        already runs Gibbs so ``compute_cv=True`` is a no-op unless
-        ``cv_inference_options`` is provided.
+        ``posterior_theta_f``. Hybrid inference initializes Gibbs sampling from
+        a finite fixed-point fit to offset profiles (targeting a uniform-prior
+        mode); the default sampler runs on unshifted profiles with
+        ``alpha=1e-8`` (raised to ``>= 1`` when ``pseudo_min == 0``) and
+        defaults to ``burn_in=50, chain_length=550, thinning=1`` (500
+        consecutive post-burn-in draws, empirically assessed on TCGA-GBM).
+        Under ``method="bayesprism"``, Stage 3 already runs Gibbs so
+        ``compute_cv=True`` is a no-op unless ``cv_inference_options`` is
+        provided.
     cv_inference_options:
         Optional Gibbs option dictionary (e.g., ``chain_length``, ``burn_in``,
         ``thinning``, ``seed``, ``allocation_sampler``) used for the Stage 3

@@ -306,7 +306,9 @@ def test_hybrid_compute_cv_defaults_and_option_b_override():
     assert emb_a.control_param["cv_inference_options"]["chain_length"] == 550
     assert emb_a.control_param["cv_inference_options"]["burn_in"] == 50
     assert emb_a.control_param["cv_inference_options"]["thinning"] == 1
-    assert emb_a.omega_cv is not None and np.isfinite(emb_a.omega_cv).all()
+    assert emb_a.omega_cv is not None
+    assert not np.isinf(emb_a.omega_cv).any()
+    assert np.isfinite(emb_a.omega_cv[1:]).all()
     np.testing.assert_allclose(emb_a.eta, emb_fp.eta)
     np.testing.assert_allclose(emb_a.omega, emb_fp.omega)
 
@@ -407,7 +409,9 @@ def test_hybrid_compute_cv_non_tumor_and_sparse_csr():
         cv_inference_options={"chain_length": 60, "burn_in": 10, "thinning": 1, "seed": 5},
     )
     assert emb_sp.control_param["cv_warm_start"] is True
-    assert emb_sp.omega_cv is not None and np.isfinite(emb_sp.omega_cv).all()
+    assert emb_sp.omega_cv is not None
+    assert not np.isinf(emb_sp.omega_cv).any()
+    assert np.isfinite(emb_sp.omega_cv[1:]).all()
 
 
 def test_large_k_sorted_order_theta_init():

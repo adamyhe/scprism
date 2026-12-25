@@ -520,7 +520,8 @@ def test_embedding_nmf_forwards_compute_cv():
     )
     assert res.omega_cv is not None
     assert res.omega_cv.shape == res.omega.shape
-    assert np.isfinite(res.omega_cv).all()
+    assert not np.isinf(res.omega_cv).any()
+    assert np.isfinite(res.omega_cv[1:]).all()
     assert res.control_param["compute_cv"] is True
 
 

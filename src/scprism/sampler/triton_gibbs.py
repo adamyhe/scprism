@@ -513,9 +513,18 @@ if _TRITON_AVAILABLE:
                 lf = tl.load(elbo_lfact_ptr + n).to(tl.float64)
                 tl.store(elbo_lfact_ptr + n, 0.0)
                 if CONDITIONAL:
-                    pos = km & (th64 > 0.0)
-                    lth = tl.where(pos, libdevice.log(tl.where(pos, th64, 1.0)), 0.0)
-                    step_elbo = -lf + tl.sum(tl.where(pos, (z + (alpha - 1.0)) * lth, 0.0), axis=0)
+                    # Use exact log-space normalized free weights so tiny alpha
+                    # draws that underflow exp() still contribute finite log(theta).
+                    log_norm_free = max_lg + libdevice.log(tl.maximum(g_sum, 1e-300))
+                    lth_free = libdevice.log(tl.maximum(tau, 1e-300)) + lg - log_norm_free
+                    free_active = is_free & (tau > 0.0)
+                    fixed_pos = km & is_fixed & (th64 > 0.0)
+                    lth_fixed = tl.where(fixed_pos, libdevice.log(tl.where(fixed_pos, th64, 1.0)), 0.0)
+                    lth = tl.where(free_active, lth_free, lth_fixed)
+                    active_elbo = free_active | fixed_pos
+                    step_elbo = -lf + tl.sum(
+                        tl.where(active_elbo, (z + (alpha - 1.0)) * lth, 0.0), axis=0
+                    )
                 else:
                     gt1 = km & (z > 1.0)
                     lfact_znk = tl.sum(

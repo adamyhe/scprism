@@ -48,14 +48,14 @@ NaN-filled unless `compute_cv=True` is enabled.
   8 CPU threads.
 - **Fast fractions + posterior uncertainty (`theta_cv` / `omega_cv`):**
   Pass `compute_cv=True` on `prism.run(method="instaprism", compute_cv=True)`
-  and `res.learn_embedding(method="fixed_point", compute_cv=True)`. Warm-starting
-  the final Gibbs chain at the converged fixed-point MAP estimate eliminates
-  uniform-start burn-in (`burn_in=50, chain_length=550, thinning=1` by
-  default), running 13–22× faster than full Gibbs (~0.50 s deconvolution and
-  ~1.35 s 20-cycle embedding on a single GPU; ~23.7 s and ~43.1 s on 8 CPU
-  threads) while matching full Gibbs posterior CVs (`ρ = 0.987–0.994`). Pass
-  `cv_inference_options={"chain_length": 1000}` for ~27–28% tighter CVs at the
-  same runtime as a standard 1,000-iteration Gibbs pass.
+  and `res.learn_embedding(method="fixed_point", compute_cv=True)`. Hybrid
+  inference initializes the final Gibbs chain from a finite fixed-point fit to
+  offset profiles (targeting a uniform-prior mode; the default sampler runs on
+  unshifted profiles with `alpha=1e-8`, `burn_in=50, chain_length=550,
+  thinning=1`, empirically assessed on TCGA-GBM), running 13–23× faster than
+  full Gibbs while closely matching full Gibbs posterior CVs
+  (`ρ = 0.987–0.994`). Pass `cv_inference_options={"chain_length": 1000}` for
+  tighter CVs at the same runtime as a standard 1,000-iteration Gibbs pass.
 - **Exact R BayesPrism parity or cell-state posterior distributions:**
   Use full `method="bayesprism"` with `allocation_sampler="exact"` (and
   `method="gibbs"` for embedding). On NVIDIA CUDA GPUs, fused Triton kernels
@@ -271,24 +271,23 @@ TCGA-GBM). Callers who prefer lower Monte Carlo variance at standard
 
 1. **Deconvolution (`prism.run(method="instaprism", compute_cv=True)`):**
    Stages 1–2 run fast deterministic InstaPrism and MAP/MLE reference updating,
-   then Stage 3 solves the fixed-point MAP on `psi_hat` and runs a single
-   MAP-warm-started BayesPrism Gibbs pass to emit final `theta_f` and
-   `theta_cv`. On TCGA-GBM, this runs 13.1–13.5× faster than full Gibbs
-   (0.50 s on GPU, 23.7 s on 8 CPU threads; 0.85 s on GPU with
-   `chain_length=1000`) while closely matching full Gibbs `theta_cv`
-   (`ρ = 0.994` vs. R BayesPrism; independent-seed GPU `ρ = 0.994`, median
-   ratio `1.000`). Note that InstaPrism's positive reference offset slightly
-   shifts the updated `psi_hat` relative to full Gibbs (`max|Δtheta_f| = 2.8e-3`
-   vs. `4.0e-4` for full Gibbs).
+   then Stage 3 initializes a single BayesPrism Gibbs pass from a finite
+   fixed-point fit to offset profiles (`tol=1e-6`, default cap `max_iter=1000`)
+   to emit final `theta_f` and `theta_cv` (on unshifted profiles with default
+   `alpha=1e-8`). On TCGA-GBM, this runs 13.1–13.5× faster than full Gibbs
+   while closely matching full Gibbs `theta_cv` (`ρ = 0.994` vs. R BayesPrism).
+   Note that InstaPrism's positive reference offset slightly shifts the updated
+   `psi_hat` relative to full Gibbs (`max|Δtheta_f| = 2.8e-3` vs. `4.0e-4` for
+   full Gibbs).
 2. **Tumor embedding (`res.learn_embedding(method="fixed_point", compute_cv=True)`):**
    Runs all EM cycles with the constrained fixed-point E-step to obtain
-   converged `eta_hat` and `omega`, solves the exact conditional fixed-point
-   MAP on the final `eta_hat` (leaving `omega` unchanged), and runs a single
-   MAP-warm-started post-convergence conditional Gibbs pass at `eta_hat` to
-   emit `omega_cv`. On 20-cycle TCGA-GBM embedding, this runs 22.0× faster
-   than 20-cycle GPU Gibbs (1.35 s vs. 29.8 s; 43.1 s on 8 CPU threads; 2.05 s
-   on GPU with `chain_length=1000`) and matches 20-cycle Gibbs `omega_cv`
-   (independent-seed GPU `ρ = 0.987`, median ratio `1.001`).
+   converged `eta_hat` and `omega` (evaluated at `eta^(T-1)` for R BayesPrism
+   parity), solves a finite conditional fixed-point fit on the final `eta_hat`
+   (leaving `omega` unchanged), and runs a single warm-started conditional
+   Gibbs pass at `eta_hat` to emit `omega_cv` (note that `omega` and `omega_cv`
+   are evaluated at `eta^(T-1)` and `eta^T`, respectively). On 20-cycle
+   TCGA-GBM embedding, this runs ~23× faster than 20-cycle GPU Gibbs and
+   closely matches 20-cycle Gibbs `omega_cv` (`ρ = 0.987`).
 
 As in BayesPrism Stage 3, both `theta_cv` and `omega_cv` quantify conditional
 posterior uncertainty given fixed updated profiles (and fixed `theta_env` for

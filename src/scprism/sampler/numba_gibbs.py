@@ -835,6 +835,7 @@ def _gibbs_exact_sample_nb(
                 Z_nk[k] += zk_sum
 
         # Dirichlet draw via Gamma
+        cond_elbo_log = 0.0
         if conditional:
             if tau > 0.0 and n_free > 0:
                 max_lg = -math.inf
@@ -847,18 +848,30 @@ def _gibbs_exact_sample_nb(
                 g_sum = 0.0
                 for k in range(K):
                     if not fixed_mask[k]:
-                        ek = _exp_nonpos_f64(theta[k] - max_lg)
-                        theta[k] = ek
-                        g_sum += ek
+                        g_sum += _exp_nonpos_f64(theta[k] - max_lg)
+                if track_elbo:
+                    log_norm = max_lg + math.log(g_sum)
+                    log_tau = math.log(tau)
+                    for k in range(K):
+                        if not fixed_mask[k]:
+                            ltk = log_tau + theta[k] - log_norm
+                            cond_elbo_log += (Z_nk[k] + (alpha - 1.0)) * ltk
+                        else:
+                            tfk = theta_fixed_n[k]
+                            if tfk > 0.0:
+                                cond_elbo_log += (Z_nk[k] + (alpha - 1.0)) * math.log(tfk)
                 scale_g = tau / g_sum
                 for k in range(K):
                     if not fixed_mask[k]:
-                        theta[k] *= scale_g
+                        theta[k] = _exp_nonpos_f64(theta[k] - max_lg) * scale_g
                     else:
                         theta[k] = theta_fixed_n[k]
             else:
                 for k in range(K):
-                    theta[k] = theta_fixed_n[k] if fixed_mask[k] else 0.0
+                    tfk = theta_fixed_n[k] if fixed_mask[k] else 0.0
+                    theta[k] = tfk
+                    if track_elbo and fixed_mask[k] and tfk > 0.0:
+                        cond_elbo_log += (Z_nk[k] + (alpha - 1.0)) * math.log(tfk)
         else:
             max_lg = -math.inf
             for k in range(K):
@@ -886,15 +899,7 @@ def _gibbs_exact_sample_nb(
                 theta_m2[k] += delta * (tk - nm)
             if track_elbo:
                 if conditional:
-                    z_logtheta = 0.0
-                    dir_alpha = 0.0
-                    for k in range(K):
-                        tk = theta[k]
-                        if tk > 0.0:
-                            ltk = math.log(tk)
-                            z_logtheta += Z_nk[k] * ltk
-                            dir_alpha += (alpha - 1.0) * ltk
-                    elbo_acc += -elbo_lfact + z_logtheta + dir_alpha
+                    elbo_acc += -elbo_lfact + cond_elbo_log
                 else:
                     lfact_znk = 0.0
                     for k in range(K):
@@ -906,11 +911,13 @@ def _gibbs_exact_sample_nb(
     for k in range(K):
         tm = theta_mean[k]
         theta_out_n[k] = tm
-        if conditional and fixed_mask[k]:
+        if conditional and (fixed_mask[k] or tau <= 0.0):
             theta_cv_out_n[k] = 0.0
-        else:
+        elif tm > 0.0:
             var = theta_m2[k] * inv_ret
-            theta_cv_out_n[k] = math.sqrt(var) / tm if (var > 0.0 and tm > 0.0) else 0.0
+            theta_cv_out_n[k] = math.sqrt(var) / tm if var > 0.0 else 0.0
+        else:
+            theta_cv_out_n[k] = math.nan
     return elbo_acc * inv_ret if compute_elbo else 0.0
 
 
@@ -1278,11 +1285,13 @@ def _gibbs_poisson_sample_nb(
     for k in range(K):
         tm = theta_mean[k]
         theta_out_n[k] = tm
-        if conditional and fixed_mask[k]:
+        if conditional and (fixed_mask[k] or tau <= 0.0):
             theta_cv_out_n[k] = 0.0
-        else:
+        elif tm > 0.0:
             var = theta_m2[k] * inv_ret
-            theta_cv_out_n[k] = math.sqrt(var) / tm if (var > 0.0 and tm > 0.0) else 0.0
+            theta_cv_out_n[k] = math.sqrt(var) / tm if var > 0.0 else 0.0
+        else:
+            theta_cv_out_n[k] = math.nan
 
 
 # ---------------------------------------------------------------------------

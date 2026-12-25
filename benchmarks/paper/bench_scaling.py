@@ -291,8 +291,9 @@ def _bench_reference_collapse_real(
         ref_csr,
         ct_all,
         cs_all,
-        genes: list[str],
+        ref_genes: list[str],
         bulk_100: np.ndarray,
+        bulk_genes: list[str],
         m_points: list[int],
         key: str | None,
     ) -> list[dict[str, Any]]:
@@ -306,8 +307,8 @@ def _bench_reference_collapse_real(
             cell_type_labels=ct_all[w_idx],
             cell_state_labels=cs_all[w_idx],
             mixture=bulk_100,
-            ref_gene_names=genes,
-            mixture_gene_names=genes,
+            ref_gene_names=ref_genes,
+            mixture_gene_names=bulk_genes,
             sample_names=sample_names,
             key=key,
             outlier_cut=1.0,
@@ -330,8 +331,8 @@ def _bench_reference_collapse_real(
                     cell_type_labels=sub_ct,
                     cell_state_labels=sub_cs,
                     mixture=bulk_100,
-                    ref_gene_names=genes,
-                    mixture_gene_names=genes,
+                    ref_gene_names=ref_genes,
+                    mixture_gene_names=bulk_genes,
                     sample_names=sample_names,
                     key=key,
                     outlier_cut=1.0,
@@ -363,10 +364,14 @@ def _bench_reference_collapse_real(
             meta_g["cell_states_all"],
             list(meta_g["pc_genes"]),
             bulk_100,
+            list(prism_g.phi_cell_state.gene_names),
             [1_000, 10_000, 50_000, 100_000, int(meta_g["ref_pc"].shape[0])],
             key=None,
         )
-    if (brca_dir / "prepared_wu2021_csr.npz").exists():
+    if brca_dir.exists() and (
+        (brca_dir / "prepared_wu2021_csr.npz").exists()
+        or (brca_dir / "Wu2021_BRCA_scRNA").exists()
+    ):
         prism_b, _, _, _, ref_b, genes_b, wu_meta = b8_mod._prepare_brca_inputs(brca_dir, max_tumors=100)
         bulk_100 = np.ascontiguousarray(prism_b.mixture[:100], dtype=np.float64)
         out["brca_scrna"] = _sweep_atlas(
@@ -375,6 +380,7 @@ def _bench_reference_collapse_real(
             wu_meta["celltype_minor"].astype(str).to_numpy(),
             list(genes_b),
             bulk_100,
+            list(prism_b.phi_cell_state.gene_names),
             [1_000, 10_000, 25_000, 50_000, int(ref_b.shape[0])],
             key="Cancer Epithelial",
         )

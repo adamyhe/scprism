@@ -50,15 +50,49 @@ if _TORCH_AVAILABLE:
             return res * scale.to(out_dtype)
         return res if scale == 1.0 else res * scale
 
+    def _sample_dirichlet_torch_with_log(
+        shapes: "torch.Tensor",
+        scale: "torch.Tensor | float" = 1.0,
+    ) -> "tuple[torch.Tensor, torch.Tensor]":
+        """Sample ``scale * Dirichlet(shapes)`` and exact fp64 ``log(theta)`` row-wise."""
+        out_dtype = shapes.dtype
+        work_dtype = torch.float32 if shapes.device.type == "mps" else torch.float64
+        s = shapes.to(work_dtype)
+        small = s < 1.0
+        base_s = torch.where(small, s + 1.0, s)
+        base = torch._standard_gamma(base_s)
+        u = 1.0 - torch.rand_like(s)
+        log_g = torch.log(base.clamp(min=1e-300 if work_dtype == torch.float64 else 1e-30)) + (
+            torch.where(small, torch.log(u) / torch.where(small, s, torch.ones_like(s)), 0.0)
+        )
+        max_lg = log_g.max(dim=1, keepdim=True).values
+        e = torch.exp(log_g - max_lg)
+        e_sum = e.sum(dim=1, keepdim=True)
+        log_norm = max_lg + torch.log(e_sum)
+        res = e / e_sum
+        if isinstance(scale, torch.Tensor):
+            sc = scale.to(work_dtype)
+            log_res = torch.log(sc.clamp(min=1e-300 if work_dtype == torch.float64 else 1e-30)) + (
+                log_g - log_norm
+            )
+            return (res * sc).to(out_dtype), log_res.to(torch.float64)
+        sc_f = float(scale)
+        log_res = float(torch.log(torch.tensor(max(sc_f, 1e-300))).item()) + (log_g - log_norm)
+        return (res if sc_f == 1.0 else res * sc_f).to(out_dtype), log_res.to(torch.float64)
+
     def _cv_from_welford(
         theta_mean: "torch.Tensor",
         theta_m2: "torch.Tensor",
         n_retained: int,
     ) -> "torch.Tensor":
-        """Compute posterior CV from Welford moments without small-mean clamp bias."""
+        """Compute posterior CV from Welford moments; undefined (NaN) at zero mean."""
         var = (theta_m2 / n_retained).clamp(min=0.0)
-        pos = (theta_mean > 0.0) & (var > 0.0)
-        return torch.where(pos, var.sqrt() / torch.where(pos, theta_mean, 1.0), 0.0)
+        pos = theta_mean > 0.0
+        return torch.where(
+            pos,
+            var.sqrt() / torch.where(pos, theta_mean, 1.0),
+            torch.full_like(theta_mean, float("nan")),
+        )
 
     def _gibbs_joint_iteration(
         phi_T: "torch.Tensor",  # (G, K), fixed for the whole chain
@@ -326,13 +360,20 @@ if _TORCH_AVAILABLE:
                     elbo_sum=elbo_sum if (track_elbo and retain) else None,
                 )
             else:
+                log_th_free_fb: "torch.Tensor | None" = None
                 if conditional is None:
                     theta.copy_(_sample_dirichlet_torch(Z_nk.to(torch.float32).add_(alpha), 1.0))
                 elif tau_has_free:
                     assert free_sel is not None
-                    theta[:, free_sel] = _sample_dirichlet_torch(
-                        Z_nk[:, free_sel].to(torch.float32).add_(alpha), tau32
-                    )
+                    if retain and track_elbo:
+                        th_f, log_th_free_fb = _sample_dirichlet_torch_with_log(
+                            Z_nk[:, free_sel].to(torch.float32).add_(alpha), tau32
+                        )
+                        theta[:, free_sel] = th_f
+                    else:
+                        theta[:, free_sel] = _sample_dirichlet_torch(
+                            Z_nk[:, free_sel].to(torch.float32).add_(alpha), tau32
+                        )
                 else:
                     assert free_sel is not None
                     theta[:, free_sel] = 0.0
@@ -344,14 +385,26 @@ if _TORCH_AVAILABLE:
                     theta2_sum.addcmul_(delta, theta64 - theta_sum)
                     if track_elbo and elbo_lfact is not None and elbo_sum is not None:
                         if conditional is not None:
-                            pos_th = theta64 > 0.0
-                            lth = torch.where(
-                                pos_th, torch.log(torch.where(pos_th, theta64, 1.0)), 0.0
-                            )
-                            elbo_sum += (
-                                -elbo_lfact
-                                + torch.where(pos_th, (Z_nk + (alpha - 1.0)) * lth, 0.0).sum(dim=1)
-                            )
+                            elbo_step = -elbo_lfact
+                            if tau_has_free and log_th_free_fb is not None:
+                                assert free_sel is not None
+                                tau_pos = (conditional[3] > 0.0).unsqueeze(1)
+                                elbo_step = elbo_step + torch.where(
+                                    tau_pos,
+                                    (Z_nk[:, free_sel] + (alpha - 1.0)) * log_th_free_fb,
+                                    0.0,
+                                ).sum(dim=1)
+                            fmask = conditional[1]
+                            if fmask.any():
+                                th_fix = theta64[:, fmask]
+                                pos_fix = th_fix > 0.0
+                                lth_fix = torch.where(
+                                    pos_fix, torch.log(torch.where(pos_fix, th_fix, 1.0)), 0.0
+                                )
+                                elbo_step = elbo_step + torch.where(
+                                    pos_fix, (Z_nk[:, fmask] + (alpha - 1.0)) * lth_fix, 0.0
+                                ).sum(dim=1)
+                            elbo_sum += elbo_step
                         else:
                             elbo_sum += torch.lgamma(Z_nk + 1.0).sum(dim=1) - elbo_lfact
 
@@ -361,6 +414,9 @@ if _TORCH_AVAILABLE:
         theta_cv = _cv_from_welford(theta_mean, theta2_sum, n_retained)
         if conditional is not None:
             theta_cv[:, conditional[1]] = 0.0
+            zero_tau = conditional[3] <= 0.0
+            if zero_tau.any():
+                theta_cv[zero_tau] = 0.0
         Z_mean = None
         if Z_sum is not None:
             if z_gt_only:
@@ -945,9 +1001,17 @@ if _TORCH_AVAILABLE:
                 Z_n[:, :, K - 1] = remaining
                 del probs
 
+            retain_step = i >= burn_in and (i - burn_in) % thinning == 0
+            log_th_free_eager: "torch.Tensor | None" = None
             if tau_has_free:
                 Z_free = Z_n[:, :, free_idx].sum(dim=1)
-                theta[:, free_idx] = _sample_dirichlet_torch(Z_free + alpha, tau.unsqueeze(1))
+                if retain_step and track_elbo:
+                    th_f, log_th_free_eager = _sample_dirichlet_torch_with_log(
+                        Z_free + alpha, tau.unsqueeze(1)
+                    )
+                    theta[:, free_idx] = th_f
+                else:
+                    theta[:, free_idx] = _sample_dirichlet_torch(Z_free + alpha, tau.unsqueeze(1))
             else:
                 theta[:, free_idx] = 0.0
             # theta[:, fixed_mask] is set once before the loop and never
@@ -955,7 +1019,7 @@ if _TORCH_AVAILABLE:
             # and boolean-mask indexing is a costly GPU sync (torch.nonzero()
             # under the hood), especially expensive on MPS.
 
-            if i >= burn_in and (i - burn_in) % thinning == 0:
+            if retain_step:
                 # NOT ``Z_sum += Z_n.to(sum_dtype)``: that materialized a full
                 # ``(N, G, K)`` float64 copy of ``Z_n`` on every retained
                 # iteration -- 1.59 GB at the GBM cell-state shape (N=169,
@@ -973,18 +1037,33 @@ if _TORCH_AVAILABLE:
                 if track_elbo and elbo_acc is not None:
                     assert Z_n is not None
                     Z_nk64 = Z_n.sum(dim=1, dtype=sum_dtype)
-                    pos_th = theta64 > 0.0
-                    lth = torch.where(pos_th, torch.log(torch.where(pos_th, theta64, 1.0)), 0.0)
-                    elbo_acc = elbo_acc + (
-                        -torch.lgamma(Z_n.to(sum_dtype) + 1.0).sum()
-                        + torch.where(pos_th, (Z_nk64 + (alpha - 1.0)) * lth, 0.0).sum()
-                    )
+                    step_elbo = -torch.lgamma(Z_n.to(sum_dtype) + 1.0).sum()
+                    if tau_has_free and log_th_free_eager is not None:
+                        tau_pos = (tau > 0.0).unsqueeze(1)
+                        step_elbo = step_elbo + torch.where(
+                            tau_pos,
+                            (Z_nk64[:, free_idx] + (alpha - 1.0)) * log_th_free_eager,
+                            0.0,
+                        ).sum()
+                    if fixed_mask.any():
+                        th_fix = theta64[:, fixed_mask]
+                        pos_fix = th_fix > 0.0
+                        lth_fix = torch.where(
+                            pos_fix, torch.log(torch.where(pos_fix, th_fix, 1.0)), 0.0
+                        )
+                        step_elbo = step_elbo + torch.where(
+                            pos_fix, (Z_nk64[:, fixed_mask] + (alpha - 1.0)) * lth_fix, 0.0
+                        ).sum()
+                    elbo_acc = elbo_acc + step_elbo
 
         if n_retained == 0:
             raise ValueError("Gibbs control retains no samples")
         theta_mean = theta_sum
         theta_cv = _cv_from_welford(theta_mean, theta2_sum, n_retained)
         theta_cv[:, fixed_mask] = 0.0
+        zero_tau = tau <= 0.0
+        if zero_tau.any():
+            theta_cv[zero_tau] = 0.0
         del Z_n, remaining, p_rem
         Z_sum.div_(n_retained)
         Z_mean = Z_sum.to(dtype)
