@@ -4,6 +4,21 @@ All notable changes to `scprism` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-25
+
+### Fixed
+
+- **Exact log-space Gamma/Dirichlet sampling and conditional ELBO at small `alpha`:**
+  - Replaced standard Gamma sampling with exact log-space Marsaglia–Tsang Gamma/Dirichlet normalization across all five Gibbs backends (pure NumPy, Numba CPU, eager PyTorch, Triton CUDA, and CUDA C++), eliminating `float64` underflow when all free components receive zero reads at small Dirichlet `alpha` (e.g., `alpha=1e-8`).
+  - Preserved normalized `log(theta)` directly from log-Gamma draws before exponentiation when `compute_elbo=True` in conditional Gibbs mode across all five backends, preventing `exp` underflow from dropping ELBO terms at tiny `alpha` with zero overhead when `compute_elbo=False`.
+- **Numerical stability guards and Welford online variance across all backends:**
+  - Switched all five Gibbs backends to Welford's online variance recurrence and removed the `1e-12` `theta_mean` clamp bias in PyTorch CV computation.
+  - Restored R BayesPrism parity by returning `NaN` for zero-mean free components (`tau > 0`) while keeping `0.0` for fixed components, `tau <= 0`, and positive-mean zero-variance entries across all five Gibbs backends.
+  - Guarded `norm_to_one` against all-zero rows and invalid `pseudo_min * G >= 1`, added a fallback to the prior malignant profile in `update_reference` when a tumor receives zero Stage-1 malignant reads, added a zero-overhead log-domain fallback in MAP/MLE softmax and objective evaluation when `pseudo_min == 0`, and made Triton `float32` Poisson rate scaling overflow-safe down to `FLT_MIN`.
+- **Paper benchmark & documentation updates:**
+  - Updated `benchmarks/paper/` (four-chain dispersed multi-`alpha` warm-start convergence diagnostics in `bench_hybrid_cv.py`, training-fold LDO/LPO filtering in `bench_gtex_cohort.py` and `bench_brca_cohort.py`, real-atlas CSR subsampling with separated bulk/reference gene labels in `bench_scaling.py`).
+  - Aligned warm-start and hybrid-mode documentation in `README.md`, `docs/inference_methods.md`, `docs/api_reference.md`, `run_prism.py`, and `embedding.py`, and added comprehensive edge-case tests in `tests/test_numerical_guards.py`.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added
@@ -115,6 +130,8 @@ Initial public release of `scprism`.
 - **Validation & benchmarks:** Unit, workflow, Torch/Triton, and R BayesPrism / R InstaPrism equivalence suites (`tests/`), plus the portable benchmark suite under `benchmarks/paper/` (B1–B5 and companion R harness) and Colab tutorials under `notebooks/`.
 - **Packaging & licensing:** `hatchling` (PEP 639) build backend supporting Python 3.10–3.14, licensed under `GPL-3.0-or-later` (`LICENSE` and third-party attributions in `NOTICE`).
 
+[0.5.1]: https://github.com/adamyhe/scprism/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/adamyhe/scprism/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/adamyhe/scprism/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/adamyhe/scprism/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/adamyhe/scprism/compare/v0.1.1...v0.2.0
